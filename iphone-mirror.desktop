@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=iPhone Mirroring
+Comment=Your iPhone in a window, with mouse and keyboard
+Exec="@EXEC@"
+Icon=phone
+Categories=Utility;
+Keywords=iphone;mirror;airplay;phone;
+StartupWMClass=io.github.glitch_spec266.IphoneMirror

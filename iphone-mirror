@@ -1,0 +1,623 @@
+#!/usr/bin/python3
+"""Your iPhone in a window on Linux, with mouse, trackpad and keyboard.
+
+  airplay:     60 fps video and sound from UxPlay, touches and keys through iphone-control (the default).
+  screenshots: a few pictures a second from iphone-control alone, for networks that block AirPlay.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from iphone_control_client import (
+    DATA_DIR,
+    IphoneControlMcpClient,
+    LiveTouch,
+    go_home,
+    RecentApps,
+    TwoFingerSwipe,
+    find_program,
+    hardware_key,
+    parse_dimensions_from_text,
+    phone_op,
+    sanitized_env,
+    start_mirroring,
+    takes_keys,
+    widget_point_to_normalized,
+)
+
+
+APP_ID = "io.github.glitch_spec266.IphoneMirror"
+VIDEO_BUFFER = 4194304  # needs net.core.rmem_max at least this large, install.sh sets it
+
+
+def generate_airplay_pin() -> str:
+    """Generate a random 4-digit AirPlay pairing PIN."""
+    return f"{secrets.randbelow(9000) + 1000}"
+
+
+def _kept(path: Path, pattern: str, make: Callable[[], str]) -> str:
+    """The value saved in `path`, made once and readable only by this user."""
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+        if re.fullmatch(pattern, value):
+            return value
+    except OSError:
+        pass
+    value = make()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as fh:
+        fh.write(value + "\n")
+    return value
+
+
+def airplay_pin(path: Path | None = None) -> str:
+    """This computer's PIN. Not a new one each time: iOS saves it and sends the old one by itself."""
+    return _kept(path or DATA_DIR / "uxplay.pin", r"[1-9]\d{3}", generate_airplay_pin)
+
+
+def receiver_name(path: Path | None = None) -> str:
+    """This computer's AirPlay name. Random, so nobody nearby can guess it and wait for the phone's screen."""
+    return _kept(path or DATA_DIR / "uxplay.name", r"Linux [0-9a-f]{6}", lambda: f"Linux {secrets.token_hex(3)}")
+
+
+def build_uxplay_command(ux_bin: str, airplay_name: str, port: int, pin: str) -> list[str]:
+    """UxPlay with a PIN and its video forwarded to localhost. A phone that gave the PIN once is remembered (-reg, -key)."""
+    return [
+        ux_bin,
+        "-n", airplay_name, "-nh",
+        "-pin", pin,
+        "-reg", str(DATA_DIR / "uxplay.register"),
+        "-key", str(DATA_DIR / "uxplay.pem"),
+        "-fps", "60",
+        "-vrtp", f"config-interval=1 mtu=60000 ! udpsink host=127.0.0.1 port={port} sync=false",
+    ]
+
+
+def doctor_report() -> dict[str, Any]:
+    ux_bin = find_program("uxplay")
+    buffer = Path("/proc/sys/net/core/rmem_max")
+    try:
+        phone_op({"op": "status"})
+        service = "running"
+    except RuntimeError as exc:
+        service = str(exc)
+    return {
+        "iphone-control": find_program("iphone-control"),
+        "iphone-control service": service,
+        "live typing": service == "running" and takes_keys(),
+        "uxplay": subprocess.run([ux_bin, "-v"], capture_output=True, text=True).stdout.splitlines()[:1] if ux_bin else None,
+        "usbmuxd": shutil.which("usbmuxd"),
+        "avahi running": subprocess.run(["systemctl", "is-active", "--quiet", "avahi-daemon"]).returncode == 0,
+        "video buffer large enough": int(buffer.read_text()) >= VIDEO_BUFFER if buffer.exists() else None,
+    }
+
+
+def run_gui(backend: str, app_to_launch: str | None, airplay_name: str) -> int:
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, GLib, Gtk, Pango
+    except (ImportError, ValueError) as exc:
+        print(f"iphone-mirror: GTK 4 (python-gobject + gtk4) unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    gst_mod = None
+    if backend == "airplay":
+        try:
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+            Gst.init(None)
+            gst_mod = Gst
+        except Exception:
+            gst_mod = None
+
+    ic_bin = find_program("iphone-control")
+    if not ic_bin:
+        print("iphone-mirror: iphone-control not found: run install.sh", file=sys.stderr)
+        return 1
+
+    class MirrorWindow(Gtk.ApplicationWindow):
+        def __init__(self, app: Gtk.Application) -> None:
+            super().__init__(application=app, title="iPhone Mirroring")
+            self.set_default_size(340, 767)  # an iPhone 16 at about true size on a 14" screen
+            self.set_size_request(240, 400)
+
+            self.mcp: IphoneControlMcpClient | None = None
+            self.uxplay_proc: subprocess.Popen[bytes] | None = None
+            self.pipeline: Any = None
+            self.airplay_pin: str | None = None
+            self.screen_w = 1179
+            self.screen_h = 2556
+            self.content_w = 1179
+            self.content_h = 2556
+            self.touch = LiveTouch(self._set_status, recovered=lambda: self._frames and self._set_status("● Mirroring"))
+            self.fingers = TwoFingerSwipe(self.touch, lambda: self._press_button("home"), self._switch_app)
+            self.recent = RecentApps()
+            self._pointer = (0.0, 0.0)
+            self._press: tuple[float, float] | None = None
+            self._at_edge = False  # the press began at the bottom edge: up means Home
+            self._scroll_idle: int = 0
+            self._typing: queue.Queue[str] = queue.Queue()  # text that has no key, or a service without live keys: pasted
+            self._live_keys = False
+            self._poll_timer: int = 0
+            self._closing = False
+            self._frames = 0
+            self._newest: tuple[Any, int, int] | None = None
+            self._connecting = False
+            self._ready = backend != "airplay"  # taps while it connects would land in Control Center
+
+            root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.set_child(root_box)
+
+            css = Gtk.CssProvider()
+            css.load_from_string(
+                "window { background: #000; } .strip { padding: 0 8px; min-height: 30px; font-size: 12px; color: #98989d; }"
+                " .strip button { min-width: 26px; min-height: 26px; padding: 0; color: #f5f5f7; } .message { color: #f5f5f7; font-size: 14px; }"
+            )
+            Gtk.StyleContext.add_provider_for_display(self.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+            self.picture = Gtk.Picture()
+            self.picture.set_can_shrink(True)
+            self.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+            self.picture.set_vexpand(True)
+            self.picture.set_hexpand(True)
+            self.picture.set_focusable(True)
+            overlay = Gtk.Overlay(child=self.picture)
+            root_box.append(overlay)
+            self.message = Gtk.Label(label="Connecting to your iPhone…", wrap=True, justify=Gtk.Justification.CENTER, css_classes=["message"])
+            self.message.set_margin_start(24)
+            self.message.set_margin_end(24)
+            self.message.set_valign(Gtk.Align.CENTER)
+            self.message.set_can_target(False)
+            overlay.add_overlay(self.message)
+
+            # Says at all times that the phone is on screen here.
+            strip = self.strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2, css_classes=["strip"])
+            root_box.append(strip)
+            self.indicator = Gtk.Label(label="● Connecting", xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+            strip.append(self.indicator)
+            for icon, tip, cb in (
+                ("go-home-symbolic", "Home Screen", lambda *_: self._press_button("home")),
+                ("mail-unread-symbolic", "Messages", lambda *_: self._launch_app("com.apple.MobileSMS")),
+                ("edit-paste-symbolic", "Paste from this computer", lambda *_: self._paste_clipboard()),
+                ("view-refresh-symbolic", "Connect again", lambda *_: self._connect()),
+            ):
+                btn = Gtk.Button(icon_name=icon, tooltip_text=tip, has_frame=False, focus_on_click=False)
+                btn.connect("clicked", cb)
+                strip.append(btn)
+
+            self._setup_input_controllers()
+            self.connect("close-request", self._on_close)
+            GLib.idle_add(self._start_backends)
+
+        def _set_status(self, msg: str) -> None:
+            GLib.idle_add(self._show_status, msg)
+
+        def _show_status(self, msg: str) -> bool:
+            if self._frames:
+                self.indicator.set_text(msg)
+                self.indicator.set_tooltip_text(msg)
+            else:
+                self.message.set_text(msg)
+            return False
+
+        def _connect(self) -> None:
+            """Have the phone mirror itself here; nothing to do on the phone except unlocking it."""
+            if self._connecting or not self.mcp or not self.airplay_pin:
+                return
+            self._connecting = True
+            self._ready = False
+            before = self._frames
+
+            def work() -> None:
+                try:
+                    start_mirroring(self.mcp, airplay_name, self.airplay_pin, lambda: self._frames > before, self._set_status, lambda: self._closing)
+                except Exception as exc:
+                    print(f"iphone-mirror: {exc}", file=sys.stderr)
+                    if not self._closing:
+                        self._set_status(
+                            f"Not connected: {exc}." if "two screens" in str(exc) else "Couldn't connect by itself. On the iPhone, open Control Center, tap Screen Mirroring, "
+                            f"pick {airplay_name} and enter {self.airplay_pin}."
+                        )
+                finally:
+                    self._connecting = False
+                    self._ready = True
+
+            threading.Thread(target=work, daemon=True).start()
+            seen = 0
+
+            def picture_is_enough() -> bool:
+                # Tidying up on the phone can hang after the picture came; touches must not wait for that.
+                nonlocal seen
+                seen += self._frames > before
+                if seen >= 10:
+                    self._ready = True
+                return self._connecting and not self._ready and not self._closing
+
+            GLib.timeout_add_seconds(1, picture_is_enough)
+
+        def _setup_input_controllers(self) -> None:
+            drag = Gtk.GestureDrag()
+            drag.connect("drag-begin", self._on_press)
+            drag.connect("drag-update", self._on_press_move)
+            drag.connect("drag-end", self._on_release)
+            self.picture.add_controller(drag)
+
+            motion = Gtk.EventControllerMotion()
+            motion.connect("motion", self._on_motion)
+            self.picture.add_controller(motion)
+
+            # The strip under the picture counts as the phone's bottom edge.
+            for widget, at in ((self.picture, lambda: self._point(*self._pointer)), (self.strip, lambda: (self.screen_w / 2, self.screen_h))):
+                scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+                scroll.connect("scroll", self._on_scroll, at)
+                scroll.connect("scroll-end", lambda *_: self._scroll_stop())
+                widget.add_controller(scroll)
+            threading.Thread(target=self._type_worker, daemon=True).start()
+
+            key_ctl = Gtk.EventControllerKey()
+            key_ctl.connect("key-pressed", self._on_key_pressed)
+            self.add_controller(key_ctl)
+
+        def _start_backends(self) -> bool:
+            threading.Thread(target=self._init_mcp, daemon=True).start()
+            threading.Thread(target=self._watch_apps, daemon=True).start()
+            if backend == "airplay":
+                self._start_uxplay_pipeline()
+            else:
+                self._poll_timer = GLib.timeout_add(350, self._poll_screenshot_tick)
+            return False
+
+        def _init_mcp(self) -> None:
+            try:
+                assert ic_bin is not None
+                self.mcp = IphoneControlMcpClient([ic_bin, "mcp", "--local"])
+                self.mcp.start()
+                st = self.mcp.status()
+                dims = parse_dimensions_from_text(st.text)
+                if dims:
+                    self.screen_w, self.screen_h = dims
+                    self.content_w, self.content_h = dims
+                self._live_keys = takes_keys()
+                if app_to_launch:
+                    self.mcp.launch_app(app_to_launch)
+                GLib.idle_add(self._connect)
+            except Exception as exc:
+                self._set_status(f"The phone can't be reached: {exc}")
+
+        def _start_uxplay_pipeline(self) -> None:
+            ux_bin = find_program("uxplay")
+            if not ux_bin or gst_mod is None:
+                self._set_status("UxPlay/GStreamer unavailable; using iphone-control frames")
+                if self._poll_timer == 0:
+                    self._poll_timer = GLib.timeout_add(350, self._poll_screenshot_tick)
+                return
+            dec = "vah264dec" if gst_mod.ElementFactory.find("vah264dec") else "avdec_h264"
+            pipe_str = (
+                # One lost packet breaks the picture until the next whole one, so: room for a second of fast video, and a
+                # thread that only empties it.
+                f'udpsrc name=video address=127.0.0.1 port=0 reuse=false buffer-size={VIDEO_BUFFER} caps="application/x-rtp,media=video,encoding-name=H264,payload=96" '
+                "! queue max-size-buffers=0 max-size-bytes=33554432 max-size-time=0 "
+                f"! rtph264depay ! h264parse ! {dec} ! videoconvert "
+                "! video/x-raw,format=RGBA ! appsink name=sink sync=false drop=true max-buffers=1 emit-signals=true"
+            )
+            self.pipeline = gst_mod.parse_launch(pipe_str)
+            sink = self.pipeline.get_by_name("sink")
+            sink.connect("new-sample", self._on_gst_sample)
+            # The port is taken here before UxPlay hears of it, so no other program on this computer can get the picture.
+            self.pipeline.set_state(gst_mod.State.READY)
+            port = self.pipeline.get_by_name("video").get_property("port")
+            if not port:
+                self._set_status("No free port for the video")
+                return
+            self.pipeline.set_state(gst_mod.State.PLAYING)
+            self.airplay_pin = airplay_pin()
+            self.uxplay_proc = subprocess.Popen(
+                build_uxplay_command(ux_bin, airplay_name, port, self.airplay_pin),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=sanitized_env(),
+            )
+
+        def _on_gst_sample(self, sink: Any) -> Any:
+            from gi.repository import Gst
+            sample = sink.emit("pull-sample")
+            if sample is None:
+                return Gst.FlowReturn.OK
+            buf = sample.get_buffer()
+            caps = sample.get_caps()
+            s = caps.get_structure(0)
+            w = int(s.get_value("width"))
+            h = int(s.get_value("height"))
+            ok, map_info = buf.map(Gst.MapFlags.READ)
+            if ok:
+                try:
+                    raw = bytes(map_info.data)
+                    stride = max(w * 4, len(raw) // max(1, h))
+                    gbytes = GLib.Bytes.new(raw)
+                    tex = Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8A8, gbytes, stride)
+                    self._show(tex, w, h)
+                finally:
+                    buf.unmap(map_info)
+            return Gst.FlowReturn.OK
+
+        def _show(self, tex: Any, w: int, h: int) -> None:
+            waiting, self._newest = self._newest, (tex, w, h)
+            if waiting is None:  # else that one is replaced: draw the newest, never a backlog
+                GLib.idle_add(self._apply_texture)
+
+        def _apply_texture(self) -> bool:
+            newest, self._newest = self._newest, None
+            if not newest:
+                return False
+            tex, w, h = newest
+            self.content_w, self.content_h = w, h
+            self.picture.set_paintable(tex)
+            self._frames += 1
+            self._ready = True
+            if self._frames == 1:
+                self.message.set_visible(False)
+                self.indicator.set_text("● Mirroring")
+            return False
+
+        def _poll_screenshot_tick(self) -> bool:
+            if self._closing:
+                return False
+            if self.mcp is None:
+                return True
+            threading.Thread(target=self._fetch_screenshot_once, daemon=True).start()
+            return True
+
+        def _fetch_screenshot_once(self) -> None:
+            if not self.mcp:
+                return
+            try:
+                res = self.mcp.screenshot()
+                if res.image_bytes:
+                    tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(res.image_bytes))
+                    w = int(tex.get_width())
+                    h = int(tex.get_height())
+                    if w > 0 and h > 0:
+                        self.screen_w, self.screen_h = w, h
+                        self._show(tex, w, h)
+            except Exception:
+                pass
+
+        def _norm_from_widget(self, x: float, y: float) -> tuple[float, float] | None:
+            return widget_point_to_normalized(
+                x, y,
+                float(self.picture.get_width()),
+                float(self.picture.get_height()),
+                float(self.content_w),
+                float(self.content_h),
+            )
+
+        def _point(self, x: float, y: float) -> tuple[float, float] | None:
+            """A place on the picture in phone points."""
+            norm = self._norm_from_widget(x, y)
+            return (norm[0] * self.screen_w, norm[1] * self.screen_h) if norm else None
+
+        def _on_motion(self, _ctl: Any, x: float, y: float) -> None:
+            self._pointer = (x, y)
+            if self.mcp and self._ready:
+                self.touch.warm()
+
+        def _on_press(self, _gesture: Any, x: float, y: float) -> None:
+            self.picture.grab_focus()
+            self._pointer = (x, y)
+            self._press = None
+            if self.mcp and self._ready and (at := self._point(x, y)):
+                self._scroll_stop()
+                self._press = at
+                self._at_edge = at[1] > self.screen_h - 20
+                if not self._at_edge:
+                    self.touch.down(*at)
+
+        def _dragged_to(self, dx: float, dy: float) -> tuple[float, float]:
+            assert self._press
+            per_px = self._points_per_px()
+            return (min(self.screen_w - 1, max(0, self._press[0] + dx * per_px)), min(self.screen_h - 1, max(0, self._press[1] + dy * per_px)))
+
+        def _points_per_px(self) -> float:
+            scale = min(self.picture.get_width() / self.screen_w, self.picture.get_height() / self.screen_h)
+            return 1 / scale if scale > 0 else 1.0
+
+        def _on_press_move(self, _gesture: Any, dx: float, dy: float) -> None:
+            if self._press and not self._at_edge:
+                self.touch.move(*self._dragged_to(dx, dy))
+
+        def _on_release(self, _gesture: Any, dx: float, dy: float) -> None:
+            if self._press and self._at_edge:
+                if -dy * self._points_per_px() > 50:
+                    self._press_button("home")
+                elif max(abs(dx), abs(dy)) < 10:  # only a tap
+                    self.touch.down(*self._press)
+                    self.touch.up(*self._press)
+            elif self._press:
+                self.touch.up(*self._dragged_to(dx, dy))
+            self._press = None
+
+        def _on_scroll(self, ctl: Any, dx: float, dy: float, at: Callable[[], tuple[float, float] | None]) -> bool:
+            where = at()
+            if not (self.mcp and self._ready and not self._press and where):
+                return False
+            device = ctl.get_current_event_device()
+            wheel = not device or device.get_source() != Gdk.InputSource.TOUCHPAD
+            step = 60.0  # one notch
+            if not wheel:  # about 2 cm of trackpad turns a page
+                step = 1.25 * self._points_per_px() * (15 if ctl.get_unit() == Gdk.ScrollUnit.WHEEL else 1)
+            self.fingers.scroll(-dx * step, -dy * step, where, self.screen_w, self.screen_h)
+            if self._scroll_idle:
+                GLib.source_remove(self._scroll_idle)
+            self._scroll_idle = GLib.timeout_add(200, self._scroll_stop)  # so that two strokes never become one
+            return True
+
+        def _scroll_stop(self) -> bool:
+            if self._scroll_idle:
+                GLib.source_remove(self._scroll_idle)
+                self._scroll_idle = 0
+            self.fingers.end()
+            return False
+
+        def _look_at_app(self) -> None:
+            try:
+                self.recent.seen((phone_op({"op": "status"}).get("data") or {}).get("foreground"))
+            except RuntimeError:
+                pass
+
+        def _watch_apps(self) -> None:
+            while not self._closing:
+                if self._ready:
+                    self._look_at_app()
+                time.sleep(2)
+
+        def _switch_app(self, by: int) -> None:
+            def work() -> None:
+                self._look_at_app()
+                app = self.recent.step(by)
+                if app and self.mcp:
+                    self._safe_call(self.mcp.launch_app, app)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _type_worker(self) -> None:
+            """One at a time and in order; letters that arrive meanwhile go together."""
+            while not self._closing:
+                text = self._typing.get()
+                while not text.endswith("\n"):
+                    try:
+                        text += self._typing.get_nowait()
+                    except queue.Empty:
+                        break
+                if self.mcp:
+                    self._safe_call(self.mcp.type_text, text.rstrip("\n"), text.endswith("\n"), False)
+
+        def _on_key_pressed(self, _ctl: Any, keyval: int, keycode: int, state: Any) -> bool:
+            if state & Gdk.ModifierType.SUPER_MASK:
+                return False
+            if self.mcp and self._live_keys:
+                char = chr(Gdk.keyval_to_unicode(keyval))
+                shift, alt, ctrl = (bool(state & mask) for mask in (Gdk.ModifierType.SHIFT_MASK, Gdk.ModifierType.ALT_MASK, Gdk.ModifierType.CONTROL_MASK))
+                if key := hardware_key(keycode - 8, char, shift, alt, ctrl):
+                    if self._ready:
+                        self.touch.key(*key)
+                    return True
+            if state & Gdk.ModifierType.CONTROL_MASK:
+                return False
+            if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                txt = "\n"
+            elif keyval == Gdk.KEY_BackSpace:
+                txt = "\b"
+            else:
+                uni = Gdk.keyval_to_unicode(keyval)
+                txt = chr(uni) if uni and uni >= 32 else ""
+            if not txt:
+                return False
+            if self.mcp:
+                if txt != "\b" and self._ready:
+                    self._typing.put(txt)
+                return True
+            return False
+
+        def _press_button(self, button: str) -> None:
+            if self.mcp and button == "home":
+                threading.Thread(target=lambda: self._safe_call(go_home, lambda: self.mcp.press_button("home"), self.touch, self.screen_w, self.screen_h), daemon=True).start()
+            elif self.mcp:
+                threading.Thread(target=lambda: self._safe_call(self.mcp.press_button, button), daemon=True).start()
+
+        def _launch_app(self, bundle_id: str) -> None:
+            if self.mcp:
+                threading.Thread(target=lambda: self._safe_call(self.mcp.launch_app, bundle_id), daemon=True).start()
+
+        def _paste_clipboard(self) -> None:
+            cb = self.get_clipboard()
+            cb.read_text_async(None, self._on_clipboard_text)
+
+        def _on_clipboard_text(self, cb: Any, res: Any) -> None:
+            try:
+                text = cb.read_text_finish(res)
+            except Exception:
+                return
+            if text and self.mcp:
+                threading.Thread(target=lambda: self._safe_call(self.mcp.type_text, text, False, False), daemon=True).start()
+
+        def _safe_call(self, fn: Any, *args: Any) -> None:
+            try:
+                fn(*args)
+            except Exception as exc:
+                self._set_status(str(exc))
+
+        def _on_close(self, *_args: Any) -> bool:
+            self._closing = True
+            if self._poll_timer:
+                GLib.source_remove(self._poll_timer)
+                self._poll_timer = 0
+            if self.pipeline and gst_mod is not None:
+                self.pipeline.set_state(gst_mod.State.NULL)
+                self.pipeline = None
+            if self.uxplay_proc:
+                try:
+                    self.uxplay_proc.terminate()
+                    self.uxplay_proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        self.uxplay_proc.kill()
+                    except OSError:
+                        pass
+                self.uxplay_proc = None
+            if self.mcp:
+                self.mcp.close()
+                self.mcp = None
+            # iOS keeps the microphone and camera from every app while the service's control session is open, and the
+            # service would hold it for a while after the last touch. Restarting it is its documented way to end it.
+            subprocess.Popen(["systemctl", "--user", "--no-block", "try-restart", "iphone-control.service"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return False
+
+    app = Gtk.Application(application_id=APP_ID)
+
+    def on_activate(gtk_app: Gtk.Application) -> None:
+        win = MirrorWindow(gtk_app)
+        win.present()
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, win.close)  # takes the receiver down with it
+
+    app.connect("activate", on_activate)
+    return app.run(None)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Your iPhone in a window, with mouse and keyboard")
+    parser.add_argument("--backend", choices=["airplay", "screenshots"], default="airplay")
+    parser.add_argument("--app", help="Optional iOS bundle ID or app name to focus on open")
+    parser.add_argument("--name", help="AirPlay receiver name (default: this computer's own)")
+    parser.add_argument("--doctor", action="store_true", help="Inspect available tools and exit")
+    args = parser.parse_args(argv)
+
+    if args.doctor:
+        print(json.dumps(doctor_report(), indent=2))
+        return 0
+
+    return run_gui(args.backend, app_to_launch=args.app, airplay_name=args.name or receiver_name())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

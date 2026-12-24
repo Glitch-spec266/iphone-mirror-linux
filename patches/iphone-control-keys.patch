@@ -1,0 +1,122 @@
+diff --git a/crates/ictl-daemon/src/core/dispatch.rs b/crates/ictl-daemon/src/core/dispatch.rs
+index 5af27f7..ffc4e3b 100644
+--- a/crates/ictl-daemon/src/core/dispatch.rs
++++ b/crates/ictl-daemon/src/core/dispatch.rs
+@@ -855,6 +855,7 @@ impl Daemon {
+                     .map(|()| Response::text_with("", outcome))
+                     .unwrap_or_else(|e| e);
+             }
++            Request::Keys { keys } => self.keys(g, keys).await.map(|()| String::new()),
+             Request::ListApps { include_system } => self.list_apps(g, include_system).await.map(|a| {
+                 let visible: Vec<&ictl_device::AppInfo> = ictl_device::apps::visible_apps(&a).collect();
+                 let apps = visible
+@@ -989,6 +990,7 @@ pub(super) fn lane(req: &Request) -> Lane {
+         | Request::ReplaceText { .. }
+         | Request::PressButton { .. }
+         | Request::Touch { .. }
++        | Request::Keys { .. }
+         | Request::ListApps { .. }
+         | Request::LaunchApp { .. }
+         | Request::TerminateApp { .. }
+diff --git a/crates/ictl-daemon/src/tools/input/gesture.rs b/crates/ictl-daemon/src/tools/input/gesture.rs
+index 53f5a5a..055c109 100644
+--- a/crates/ictl-daemon/src/tools/input/gesture.rs
++++ b/crates/ictl-daemon/src/tools/input/gesture.rs
+@@ -214,6 +214,11 @@ impl Daemon {
+         self.send_touch(g, phase, x, y).await
+     }
+ 
++    /// Keys from the user's own keyboard ([`crate::protocol::Request::Keys`])
++    pub(crate) async fn keys(&self, g: &mut Inner, keys: Vec<(u64, Option<u64>)>) -> crate::error::Result<()> {
++        self.hid_do(g, move |h| Box::pin(h.type_usages(keys, Duration::from_millis(4)))).await
++    }
++
+     pub(in crate::tools) async fn send_touch(
+         &self,
+         g: &mut Inner,
+diff --git a/crates/ictl-mcp/src/result.rs b/crates/ictl-mcp/src/result.rs
+index 9e8b57f..c3e8c48 100644
+--- a/crates/ictl-mcp/src/result.rs
++++ b/crates/ictl-mcp/src/result.rs
+@@ -25,6 +25,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
+         // the web viewer's finger isn't an MCP tool; the person watching sees any alert
+         Request::PressButton { .. }
+         | Request::Touch { .. }
++        | Request::Keys { .. }
+         | Request::TerminateApp { .. }
+         | Request::SelectDevice { .. }
+         | Request::InstallApp { .. }
+diff --git a/crates/ictl-protocol/src/request.rs b/crates/ictl-protocol/src/request.rs
+index 4b9a40f..2ba6d90 100644
+--- a/crates/ictl-protocol/src/request.rs
++++ b/crates/ictl-protocol/src/request.rs
+@@ -219,6 +219,11 @@ pub enum Request {
+         #[serde(default)]
+         y: f64,
+     },
++    /// Keys pressed one after another as on a hardware keyboard: (HID usage, usage of the modifier held with it).
++    /// Nothing is pasted or read back, so it is as fast as [`Self::Touch`]
++    Keys {
++        keys: Vec<(u64, Option<u64>)>,
++    },
+     ListApps {
+         include_system: bool,
+     },
+@@ -523,6 +528,7 @@ impl Request {
+             | Self::ReplaceText { .. }
+             | Self::PressButton { .. }
+             | Self::Touch { .. }
++            | Self::Keys { .. }
+             | Self::LaunchApp { .. }
+             | Self::TerminateApp { .. }
+             | Self::OpenUrl { .. }
+diff --git a/crates/ictl-protocol/src/tests.rs b/crates/ictl-protocol/src/tests.rs
+index 5a80369..aef9040 100644
+--- a/crates/ictl-protocol/src/tests.rs
++++ b/crates/ictl-protocol/src/tests.rs
+@@ -316,6 +316,7 @@ fn all_request_variant_samples() -> Vec<Request> {
+         Request::ReplaceText { text: "world".into(), submit: false },
+         Request::PressButton { button: "home".into() },
+         Request::Touch { phase: TouchPhase::Move, x: 5.0, y: 6.0 },
++        Request::Keys { keys: vec![(0x04, Some(0xE1)), (0x2A, None)] },
+         Request::ListApps { include_system: false },
+         Request::LaunchApp { app: "com.apple.Preferences".into() },
+         Request::TerminateApp { app: "com.apple.Preferences".into() },
+@@ -389,6 +390,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
+             Request::ReplaceText { .. } => "replace_text",
+             Request::PressButton { .. } => "press_button",
+             Request::Touch { .. } => "touch",
++            Request::Keys { .. } => "keys",
+             Request::ListApps { .. } => "list_apps",
+             Request::LaunchApp { .. } => "launch_app",
+             Request::TerminateApp { .. } => "terminate_app",
+@@ -441,7 +443,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
+         let roundtrip: Request = serde_json::from_str(&wire).unwrap();
+         assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
+     }
+-    assert_eq!(ops.len(), 52, "update golden test list whenever Request variants change");
++    assert_eq!(ops.len(), 53, "update golden test list whenever Request variants change");
+ }
+ 
+ #[test]
+@@ -1068,7 +1070,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
+     };
+ 
+     let cases = all_request_variant_samples();
+-    assert_eq!(cases.len(), 52);
++    assert_eq!(cases.len(), 53);
+ 
+     for req in cases {
+         let env = RequestEnvelope::new(req.clone(), full_meta.clone());
+diff --git a/crates/ictl-tasks/src/scope.rs b/crates/ictl-tasks/src/scope.rs
+index 5f26af8..700bca8 100644
+--- a/crates/ictl-tasks/src/scope.rs
++++ b/crates/ictl-tasks/src/scope.rs
+@@ -64,6 +64,7 @@ pub fn scope_check(req: &Request) -> Option<Check> {
+         | Request::Swipe { .. }
+         | Request::TypeText { .. }
+         | Request::ReplaceText { .. }
++        | Request::Keys { .. }
+         | Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. } => Some(Check::Foreground),
+         Request::WebEval { .. } => Some(Check::Page),
+         Request::InstallApp { path } => Some(Check::AlwaysWhenScoped {
