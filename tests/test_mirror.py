@@ -335,7 +335,8 @@ def test_live_touch_drops_a_press_that_waited_too_long(monkeypatch: pytest.Monke
     assert sent[1:] == ["down", "up"]
 
 
-def test_typing_is_sent_in_order_with_touches_and_never_loses_a_letter() -> None:
+def test_typing_is_sent_in_order_with_touches_and_never_loses_a_letter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ic, "MAX_KEYS", 15)
     sent = []
 
     def send(request: dict) -> None:
@@ -346,10 +347,11 @@ def test_typing_is_sent_in_order_with_touches_and_never_loses_a_letter() -> None
     touch.down(1, 1)
     touch.up(1, 1)
     for usage in range(4, 24):
-        touch.key(usage, 0xE1 if usage == 4 else None)
+        touch.key(usage, [0xE1] if usage == 4 else None)
     time.sleep(0.4)
-    assert sent[:2] == ["down", "up"] and len(sent) <= 4  # letters that waited go together
-    assert [key for keys in sent[2:] for key in keys] == [[4, 0xE1]] + [[usage, None] for usage in range(5, 24)]
+    assert sent[:2] == ["down", "up"] and len(sent) <= 5  # letters that waited go together
+    assert max(len(keys) for keys in sent[2:]) == 15  # but no more than the service takes
+    assert [key for keys in sent[2:] for key in keys] == [{"key": 4, "modifiers": [0xE1]}] + [{"key": usage, "modifiers": []} for usage in range(5, 24)]
 
 
 def test_a_key_does_not_lift_the_finger() -> None:
@@ -362,7 +364,7 @@ def test_a_key_does_not_lift_the_finger() -> None:
     touch.move(2, 2)
     touch.up(3, 3)
     time.sleep(0.05)
-    assert sent == ["down", [[4, None]], "move", "up"]
+    assert sent == ["down", [{"key": 4, "modifiers": []}], "move", "up"]
 
 
 def test_keys_are_not_saved_up_while_the_phone_refuses() -> None:
@@ -381,14 +383,14 @@ def test_keys_are_not_saved_up_while_the_phone_refuses() -> None:
 
 
 @pytest.mark.parametrize("evdev, char, held, key", [
-    (30, "a", (), (0x04, None)),
-    (30, "A", ("shift",), (0x04, 0xE1)),
-    (30, "A", (), (0x04, 0xE1)),  # Caps Lock
-    (3, "@", ("shift",), (0x1F, 0xE1)),
-    (14, "", (), (0x2A, None)),
-    (105, "", ("alt",), (0x50, 0xE2)),
-    (30, "a", ("ctrl",), (0x04, 0xE3)),
-    (44, "Z", ("ctrl", "shift"), None),  # one modifier at a time: this would undo instead of redo
+    (30, "a", (), (0x04, [])),
+    (30, "A", ("shift",), (0x04, [0xE1])),
+    (30, "A", (), (0x04, [0xE1])),  # Caps Lock
+    (3, "@", ("shift",), (0x1F, [0xE1])),
+    (14, "", (), (0x2A, [])),
+    (105, "", ("alt",), (0x50, [0xE2])),
+    (30, "a", ("ctrl",), (0x04, [0xE3])),
+    (44, "Z", ("ctrl", "shift"), (0x1D, [0xE1, 0xE3])),  # redo
     (18, "é", (), None),
     (42, "", ("shift",), None),
 ])
@@ -396,11 +398,14 @@ def test_keys_become_the_phone_s_hardware_keys(evdev: int, char: str, held: tupl
     assert ic.hardware_key(evdev, char, *(name in held for name in ("shift", "alt", "ctrl"))) == key
 
 
-def test_a_service_without_live_keys_is_noticed(monkeypatch: pytest.MonkeyPatch) -> None:
-    def stock(request: dict) -> dict:
-        raise RuntimeError("malformed request: unknown variant `keys`, expected one of `status`")
+@pytest.mark.parametrize("answer, takes", [
+    ("malformed request: unknown variant `keys`, expected one of `status`", False),
+    ("malformed request: invalid type: map, expected a tuple of size 2", False),  # the first version of the patch
+    ("key must be a HID keyboard usage from 4 to 231", True),
+])
+def test_a_service_without_live_keys_is_noticed(monkeypatch: pytest.MonkeyPatch, answer: str, takes: bool) -> None:
+    def refuse(request: dict) -> dict:
+        raise RuntimeError(answer)
 
-    monkeypatch.setattr(ic, "phone_op", stock)
-    assert not ic.takes_keys()
-    monkeypatch.setattr(ic, "phone_op", lambda request: {})
-    assert ic.takes_keys()
+    monkeypatch.setattr(ic, "phone_op", refuse)
+    assert ic.takes_keys() is takes

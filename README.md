@@ -48,7 +48,7 @@ Install these first, then run `./install.sh`: git, cmake, a C and C++ compiler, 
 | Swipe sideways on the bottom edge | Previous or next app |
 | Swipe down from the top right | Control Center |
 | Swipe down from the rest of the top | Notification Center |
-| Ctrl+C, Ctrl+V, Ctrl+A | Command+C, V, A on the phone |
+| Ctrl+C, Ctrl+V, Ctrl+A, Ctrl+Shift+Z | Command+C, V, A, Shift+Z on the phone |
 
 The buttons under the picture are Home, Messages, paste this computer's clipboard, and connect again.
 
@@ -60,7 +60,6 @@ If your network blocks AirPlay, `iphone-mirror --backend screenshots` shows a fe
 - The phone must stay unlocked, and its screen stays on.
 - While the window is open, apps on the phone may not get the microphone or camera. Closing the window gives them back.
 - Phone calls are not carried over.
-- Shortcuts with two modifiers, such as Ctrl+Shift+Z, are not sent.
 
 ## If something is wrong
 

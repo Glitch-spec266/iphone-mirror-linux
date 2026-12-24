@@ -286,9 +286,9 @@ def phone_op(request: dict[str, Any]) -> dict[str, Any]:
 def takes_keys() -> bool:
     """Whether the service has live keys (patches/iphone-control-keys.patch); the stock one can only paste text."""
     try:
-        phone_op({"op": "keys", "keys": []})
+        phone_op({"op": "keys", "keys": [{"key": 0}]})  # no such key: refused, and nothing is pressed
     except RuntimeError as exc:
-        return "unknown variant" not in str(exc)
+        return "malformed request" not in str(exc)  # stock, or built with the first version of the patch
     return True
 
 
@@ -302,15 +302,16 @@ KEY_USAGES = {
 }
 
 
-def hardware_key(code: int, char: str, shift: bool, alt: bool, ctrl: bool) -> tuple[int, int | None] | None:
-    """A key press as (usage, modifier) for the phone, Ctrl as Command; None if it is no key there."""
+def hardware_key(code: int, char: str, shift: bool, alt: bool, ctrl: bool) -> tuple[int, list[int]] | None:
+    """A key press as (usage, modifiers) for the phone, Ctrl as Command; None if it is no key there."""
     if code not in KEY_USAGES or char > "~":
         return None
     if char.isalpha() and not ctrl:
         shift = char.isupper()  # Caps Lock
-    held = [usage for on, usage in ((shift, 0xE1), (alt, 0xE2), (ctrl, 0xE3)) if on]
-    # shortcut: the service holds one modifier per key, extend its Keys request when Cmd+Shift shortcuts are wanted.
-    return (KEY_USAGES[code], held[0] if held else None) if len(held) < 2 else None
+    return KEY_USAGES[code], [usage for on, usage in ((shift, 0xE1), (alt, 0xE2), (ctrl, 0xE3)) if on]
+
+
+MAX_KEYS = 64  # the service takes no more in one request
 
 
 class LiveTouch:
@@ -326,7 +327,7 @@ class LiveTouch:
 
     def __init__(self, failed: Any = None, send: Any = phone_op, recovered: Any = None) -> None:
         self._failed, self._send, self._recovered = failed, send, recovered
-        self._queue: list[tuple[str, float, float, float]] = []
+        self._queue: list[tuple[str, Any, Any, float]] = []
         self._cv = threading.Condition()
         self._warm = 0.0
         self._fails = 0
@@ -334,25 +335,25 @@ class LiveTouch:
         self._wanted = 0.0  # when the user last pointed at the phone
         threading.Thread(target=self._run, daemon=True).start()
 
-    def _put(self, phase: str, x: float, y: float) -> None:
+    def _put(self, phase: str, x: Any, y: Any) -> None:
         with self._cv:
             if phase == "move" and self._queue and self._queue[-1][0] == "move":
                 self._queue.pop()
-            self._queue.append((phase, round(x, 1), round(y, 1), time.monotonic()))
+            self._queue.append((phase, x, y, time.monotonic()))
             self._wanted = time.monotonic()
             self._cv.notify()
 
     def down(self, x: float, y: float) -> None:
-        self._put("down", x, y)
+        self._put("down", round(x, 1), round(y, 1))
 
     def move(self, x: float, y: float) -> None:
-        self._put("move", x, y)
+        self._put("move", round(x, 1), round(y, 1))
 
     def up(self, x: float, y: float) -> None:
-        self._put("up", x, y)
+        self._put("up", round(x, 1), round(y, 1))
 
-    def key(self, usage: int, modifier: int | None = None) -> None:
-        self._put("key", usage, modifier or 0)
+    def key(self, usage: int, modifiers: list[int] | None = None) -> None:
+        self._put("key", usage, modifiers or [])
 
     def warm(self) -> None:
         """Opening the touch connection takes half a second and it closes when idle: do it before the first touch."""
@@ -382,14 +383,14 @@ class LiveTouch:
                 if not self._queue:
                     self._cv.wait(0.1 if held else max(0.02, self._retry_at - time.monotonic()) if self._fails else None)
                 now = time.monotonic()
-                keys: list[list[int | None]] = []
+                keys: list[dict[str, Any]] = []
                 if self._queue:
                     phase, x, y, since = self._queue.pop(0)
                     if phase == "key":
-                        keys.append([int(x), int(y) or None])
-                    while keys and self._queue and self._queue[0][0] == "key":  # typed while the last ones were on their way
+                        keys.append({"key": x, "modifiers": y})
+                    while 0 < len(keys) < MAX_KEYS and self._queue and self._queue[0][0] == "key":  # typed while the last ones were on their way
                         _, x, y, _ = self._queue.pop(0)
-                        keys.append([int(x), int(y) or None])
+                        keys.append({"key": x, "modifiers": y})
                 elif held:
                     phase, x, y, since = "move", *held, now  # a real finger keeps reporting while it rests: long press, app switcher
                 elif self._fails and now >= self._retry_at:

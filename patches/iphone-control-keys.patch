@@ -1,8 +1,8 @@
 diff --git a/crates/ictl-daemon/src/core/dispatch.rs b/crates/ictl-daemon/src/core/dispatch.rs
-index 5af27f7..ffc4e3b 100644
+index 04d2ae4..ef25bdf 100644
 --- a/crates/ictl-daemon/src/core/dispatch.rs
 +++ b/crates/ictl-daemon/src/core/dispatch.rs
-@@ -855,6 +855,7 @@ impl Daemon {
+@@ -1060,6 +1060,7 @@ impl Daemon {
                      .map(|()| Response::text_with("", outcome))
                      .unwrap_or_else(|e| e);
              }
@@ -10,7 +10,7 @@ index 5af27f7..ffc4e3b 100644
              Request::ListApps { include_system } => self.list_apps(g, include_system).await.map(|a| {
                  let visible: Vec<&ictl_device::AppInfo> = ictl_device::apps::visible_apps(&a).collect();
                  let apps = visible
-@@ -989,6 +990,7 @@ pub(super) fn lane(req: &Request) -> Lane {
+@@ -1194,6 +1195,7 @@ pub(super) fn lane(req: &Request) -> Lane {
          | Request::ReplaceText { .. }
          | Request::PressButton { .. }
          | Request::Touch { .. }
@@ -18,22 +18,556 @@ index 5af27f7..ffc4e3b 100644
          | Request::ListApps { .. }
          | Request::LaunchApp { .. }
          | Request::TerminateApp { .. }
+@@ -1492,6 +1494,20 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
+                 crate::protocol::MAX_SEQUENCE_POINTS
+             ));
+         }
++        Request::Keys { keys } if !(1..=crate::protocol::MAX_KEYS).contains(&keys.len()) => {
++            return Err(ictl_l10n::trf!(
++                "一次要发 1 到 {} 个按键",
++                "keys takes 1 to {} key presses",
++                crate::protocol::MAX_KEYS
++            ));
++        }
++        Request::Keys { keys } if !keys.iter().all(crate::protocol::KeyChord::is_valid) => {
++            return Err(ictl_l10n::tr!(
++                "key 要是 HID 键盘用途码 4 到 231，modifiers 要是 224 到 231，不能重复，也不能和 key 相同",
++                "key must be a HID keyboard usage from 4 to 231, and modifiers from 224 to 231, each once and not the key itself"
++            )
++            .into());
++        }
+         Request::PressButton { button } if ictl_device::hid::Button::parse(button).is_none() => {
+             return Err(ictl_l10n::tr!(
+                 "button 只能是 home / volume_up / volume_down / lock",
+diff --git a/crates/ictl-daemon/src/core/tests.rs b/crates/ictl-daemon/src/core/tests.rs
+index 82cb828..bc868ab 100644
+--- a/crates/ictl-daemon/src/core/tests.rs
++++ b/crates/ictl-daemon/src/core/tests.rs
+@@ -979,6 +979,12 @@ fn the_app_in_front_is_judged_again_without_asking() {
+ /// Requests that can't run are refused before they take the device lock and drop the cached tree
+ #[test]
+ fn hopeless_requests_are_refused_up_front() {
++    let keys = |keys: &[(u64, &[u64])]| Request::Keys {
++        keys: keys
++            .iter()
++            .map(|(key, modifiers)| crate::protocol::KeyChord { key: *key, modifiers: modifiers.to_vec() })
++            .collect(),
++    };
+     let bad = [
+         Request::Tap { x: 1.0, y: 1.0, count: 0 },
+         Request::Tap { x: 1.0, y: 1.0, count: crate::protocol::MAX_TAP_COUNT + 1 },
+@@ -989,6 +995,15 @@ fn hopeless_requests_are_refused_up_front() {
+         Request::TapSequence { points: vec![(1.0, 1.0); crate::protocol::MAX_SEQUENCE_POINTS + 1] },
+         Request::TapSequence { points: vec![(1.0, f64::NAN)] },
+         Request::PressButton { button: "power".into() },
++        keys(&[]),
++        keys(&vec![(0x04, &[] as &[u64]); crate::protocol::MAX_KEYS + 1]),
++        keys(&[(0x03, &[])]),
++        keys(&[(0xE8, &[])]),
++        keys(&[(0x04, &[]), (0x04, &[0x05])]),
++        keys(&[(0x04, &[0xDF])]),
++        keys(&[(0x04, &[0xE8])]),
++        keys(&[(0x04, &[0xE1, 0xE3, 0xE1])]),
++        keys(&[(0xE1, &[0xE1])]),
+     ];
+     for r in bad {
+         assert!(check_request(&r).is_err(), "{r:?}");
+@@ -998,6 +1013,8 @@ fn hopeless_requests_are_refused_up_front() {
+         Request::TapSequence { points: vec![(1.0, 1.0); crate::protocol::MAX_SEQUENCE_POINTS] },
+         Request::PressButton { button: "home".into() },
+         Request::PressButton { button: "volume_up".into() },
++        keys(&vec![(0x04, &[] as &[u64]); crate::protocol::MAX_KEYS]),
++        keys(&[(0x1D, &[0xE3, 0xE1]), (0xE7, &[]), (0x04, &[0xE0, 0xE7])]),
+     ];
+     for r in good {
+         assert!(check_request(&r).is_ok(), "{r:?}");
 diff --git a/crates/ictl-daemon/src/tools/input/gesture.rs b/crates/ictl-daemon/src/tools/input/gesture.rs
-index 53f5a5a..055c109 100644
+index 53f5a5a..c5d20e2 100644
 --- a/crates/ictl-daemon/src/tools/input/gesture.rs
 +++ b/crates/ictl-daemon/src/tools/input/gesture.rs
-@@ -214,6 +214,11 @@ impl Daemon {
+@@ -214,6 +214,20 @@ impl Daemon {
          self.send_touch(g, phase, x, y).await
      }
  
-+    /// Keys from the user's own keyboard ([`crate::protocol::Request::Keys`])
-+    pub(crate) async fn keys(&self, g: &mut Inner, keys: Vec<(u64, Option<u64>)>) -> crate::error::Result<()> {
++    /// Keys from the user's own keyboard ([`crate::protocol::Request::Keys`]). On purpose without `ensure_unlocked`:
++    /// this is how someone types the passcode on the lock screen from a mirroring window
++    pub(crate) async fn keys(&self, g: &mut Inner, keys: Vec<crate::protocol::KeyChord>) -> crate::error::Result<()> {
++        // said here, as `hid` would say that WDA is down, also when it is up
++        if !self.after_wda(g).has_hid() {
++            return Err(Error::preflight(ictl_l10n::tr!(
++                "实时按键需要 iOS 27 或更高版本",
++                "Live key presses need iOS 27 or later"
++            )));
++        }
++        let keys = keys.into_iter().map(|k| (k.key, k.modifiers)).collect();
 +        self.hid_do(g, move |h| Box::pin(h.type_usages(keys, Duration::from_millis(4)))).await
 +    }
 +
      pub(in crate::tools) async fn send_touch(
          &self,
          g: &mut Inner,
+diff --git a/crates/ictl-daemon/src/tools/mod.rs b/crates/ictl-daemon/src/tools/mod.rs
+index dca43a9..870d056 100644
+--- a/crates/ictl-daemon/src/tools/mod.rs
++++ b/crates/ictl-daemon/src/tools/mod.rs
+@@ -1105,6 +1105,33 @@ mod tests {
+         }
+     }
+ 
++    /// Below iOS 27 live keys say what they need, whether WDA is up or not: not that WDA is down
++    #[tokio::test]
++    async fn live_keys_below_ios_27_say_so() {
++        let d = crate::core::tests::test_daemon("keys-no-hid");
++        let mut g = d.inner.lock().await;
++        g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
++        for state in [crate::machine::DeviceState::Ready, crate::machine::DeviceState::WdaStarting { last_error: None }]
++        {
++            g.conn.state = state;
++            for (lang, want) in [(ictl_l10n::Lang::En, "need iOS 27"), (ictl_l10n::Lang::Zh, "需要 iOS 27")] {
++                let keys = vec![crate::protocol::KeyChord { key: 0x04, modifiers: vec![] }];
++                let e = ictl_l10n::scope(lang, d.keys(&mut g, keys)).await.unwrap_err();
++                assert!(
++                    matches!(
++                        &e,
++                        Error::Action {
++                            delivery: crate::protocol::Delivery::NotSent,
++                            stage: crate::protocol::FailureStage::Preflight,
++                            message,
++                        } if message.contains(want) && !message.contains("WDA")
++                    ),
++                    "{e:?}"
++                );
++            }
++        }
++    }
++
+     /// Without WDA, a device below iOS 27 gets the usual "no HID fallback" for taps, swipes and a finger, at once:
+     /// not an orientation error after a screenshot (iPad mini 5, iPadOS 26: "turn it to portrait")
+     #[tokio::test]
+diff --git a/crates/ictl-daemon/src/tools/native/hid.rs b/crates/ictl-daemon/src/tools/native/hid.rs
+index 4ebd52d..b93c4f5 100644
+--- a/crates/ictl-daemon/src/tools/native/hid.rs
++++ b/crates/ictl-daemon/src/tools/native/hid.rs
+@@ -23,7 +23,7 @@ const TYPING_INTO_FRESH: Duration = Duration::from_secs(30);
+ const ASK_FIELDS: usize = 8;
+ /// How long typed keys may take to show in the field ([`Daemon::native_type_keys`])
+ const KEYS_SHOWN: Duration = Duration::from_millis(1200);
+-/// The pause after each typed key
++/// The pause between typed keys
+ const KEY_GAP: Duration = Duration::from_millis(12);
+ /// After one Backspace of a take-back ([`take_back`]), how long the field may take to show it
+ const BACKSPACE_SHOWN: Duration = Duration::from_millis(500);
+diff --git a/crates/ictl-device/src/hid.rs b/crates/ictl-device/src/hid.rs
+index 0c2eece..60c0d06 100644
+--- a/crates/ictl-device/src/hid.rs
++++ b/crates/ictl-device/src/hid.rs
+@@ -349,13 +349,13 @@ async fn surface_and_keys_ready<R: ReadWrite>(
+ ///   yet; ONLY used by `close()` to send a harmless RELEASE if sample 0 was cancelled mid-write, and NEVER exposed via
+ ///   [`HidSession::contact`] so a stalled/timed-out tunnel cannot trigger a phantom tap (`finish_at`) at the drag
+ ///   start on the next session.
+-/// - `held_modifier`: `KEY_LEFT_SHIFT`, `KEY_LEFT_ALT` or `KEY_LEFT_GUI` currently held down or potentially left down by a cancelled
+-///   or failed keyboard call; released before the next keyboard call and on [`HidSession::close`].
+-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++/// - `held_modifier`: modifiers (in the order they were pressed) currently held down or potentially left down by a
++///   cancelled or failed keyboard call; released in reverse before the next keyboard call and on [`HidSession::close`].
++#[derive(Debug, Default, Clone, PartialEq, Eq)]
+ struct InputRecovery {
+     contact: Option<(u16, u16)>,
+     tentative_contact: Option<(u16, u16)>,
+-    held_modifier: Option<u64>,
++    held_modifier: Vec<u64>,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -374,10 +374,7 @@ impl InputRecovery {
+     /// Consumes tracked recovery state into the ordered compensating events [`HidSession::close`] sends before stopping
+     /// the media stream: modifier Up first, then a harmless finger RELEASE for either a confirmed or tentative contact.
+     fn take_close_actions(&mut self) -> Vec<CloseAction> {
+-        let mut actions = Vec::new();
+-        if let Some(usage) = self.held_modifier.take() {
+-            actions.push(CloseAction::ReleaseModifier(usage));
+-        }
++        let mut actions: Vec<_> = self.held_modifier.drain(..).rev().map(CloseAction::ReleaseModifier).collect();
+         let lift = self.contact.take().or(self.tentative_contact.take());
+         self.tentative_contact = None;
+         if let Some((x, y)) = lift {
+@@ -642,12 +639,15 @@ impl HidSession {
+         .await
+     }
+ 
+-    /// Keys by usage and modifier ([`Layout`]), `gap` after each: for a layout other than the US one of
+-    /// [`Self::type_ascii`]
+-    pub async fn type_usages(&mut self, keys: Vec<(u64, Option<u64>)>, gap: Duration) -> Result<()> {
++    /// Keys by usage, each with the modifiers it is pressed under (at most one from a [`Layout`], any number from the
++    /// user's own keyboard), `gap` between them: for a layout other than the US one of [`Self::type_ascii`]
++    pub async fn type_usages<M>(&mut self, keys: Vec<(u64, M)>, gap: Duration) -> Result<()>
++    where
++        M: IntoIterator<Item = u64> + Send,
++    {
+         let d = Duration::from_secs(10) + Duration::from_millis(50 * keys.len() as u64);
+         limit(ictl_l10n::text!("HID 输入", "HID typing"), d, async {
+-            if keys.is_empty() && self.recovery.held_modifier.is_none() {
++            if keys.is_empty() && self.recovery.held_modifier.is_empty() {
+                 return Ok(());
+             }
+             self.wait_indigo_ready().await;
+@@ -657,7 +657,7 @@ impl HidSession {
+     }
+ 
+     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
+-        if keys.is_empty() && self.recovery.held_modifier.is_none() {
++        if keys.is_empty() && self.recovery.held_modifier.is_empty() {
+             return Ok(());
+         }
+         self.wait_indigo_ready().await;
+@@ -812,44 +812,33 @@ async fn send_drag_samples<S: TouchSender>(
+     Ok(())
+ }
+ 
+-/// Releases any modifier key (`KEY_LEFT_SHIFT` or `KEY_LEFT_GUI`) left recorded in `held_modifier` after an earlier
+-/// cancelled or failed keyboard call on the same HID session.
+-async fn release_held_modifier<S: KeySender>(held_modifier: &mut Option<u64>, sender: &mut S) -> Result<()> {
+-    if let Some(usage) = *held_modifier {
+-        sender.send_key(usage, ButtonState::Up).await?;
+-        *held_modifier = None;
++/// Releases the modifiers recorded in `held_modifier`, last pressed first. Each one is tried even if another fails;
++/// those that failed stay recorded for the next keyboard call or [`HidSession::close`].
++async fn release_held_modifier<S: KeySender>(held_modifier: &mut Vec<u64>, sender: &mut S) -> Result<()> {
++    let mut result = Ok(());
++    for i in (0..held_modifier.len()).rev() {
++        match sender.send_key(held_modifier[i], ButtonState::Up).await {
++            Ok(()) => {
++                held_modifier.remove(i);
++            }
++            Err(e) => result = result.and(Err(e)),
++        }
+     }
+-    Ok(())
++    result
+ }
+ 
+-/// Sends a Command (`KEY_LEFT_GUI`) shortcut, releasing any previously held modifier first and recording
+-/// `KEY_LEFT_GUI` in `held_modifier` across the Down..Up span so both mid-sequence errors and future cancellation
+-/// are compensated on the next keyboard call or [`HidSession::close`].
++/// Sends a Command (`KEY_LEFT_GUI`) shortcut as one chord ([`send_chords_with`]).
+ async fn send_command_shortcut_with<S: KeySender>(
+-    held_modifier: &mut Option<u64>,
++    held_modifier: &mut Vec<u64>,
+     key: u64,
+     sender: &mut S,
+ ) -> Result<()> {
+-    release_held_modifier(held_modifier, sender).await?;
+-    *held_modifier = Some(KEY_LEFT_GUI);
+-    sender.send_key(KEY_LEFT_GUI, ButtonState::Down).await?;
+-    let r = async {
+-        sender.send_key(key, ButtonState::Down).await?;
+-        sender.send_key(key, ButtonState::Up).await
+-    }
+-    .await;
+-    let up = sender.send_key(KEY_LEFT_GUI, ButtonState::Up).await;
+-    if up.is_ok() {
+-        *held_modifier = None;
+-    }
+-    r?;
+-    up
++    send_chords_with(held_modifier, vec![(key, [KEY_LEFT_GUI])], Duration::ZERO, sender).await
+ }
+ 
+-/// Sends keyboard keystrokes, releasing any previously held modifier first and tracking `KEY_LEFT_SHIFT` in
+-/// `held_modifier` so both mid-sequence errors and future cancellation never leave Shift stuck down on the device.
++/// [`send_chords_with`] for keys that are pressed alone or under Shift.
+ async fn send_keys_with<S: KeySender>(
+-    held_modifier: &mut Option<u64>,
++    held_modifier: &mut Vec<u64>,
+     keys: Vec<(u64, bool)>,
+     delay: Duration,
+     sender: &mut S,
+@@ -858,37 +847,35 @@ async fn send_keys_with<S: KeySender>(
+     send_chords_with(held_modifier, keys, delay, sender).await
+ }
+ 
+-/// [`send_keys_with`], each key with the one modifier it is pressed under, if any (Shift, or Option for what a
+-/// layout keeps there), tracked in `held_modifier` the same way.
+-async fn send_chords_with<S: KeySender>(
+-    held_modifier: &mut Option<u64>,
+-    keys: Vec<(u64, Option<u64>)>,
++/// Sends each key as an atomic chord: its modifiers down in order, the key down and up, the modifiers up in reverse;
++/// `delay` between chords. Modifiers left over from an earlier call are released first, and those of the current chord
++/// are in `held_modifier` from before their Down until their Up, so neither an error nor a cancellation leaves one
++/// stuck down on the device.
++async fn send_chords_with<S: KeySender, M: IntoIterator<Item = u64>>(
++    held_modifier: &mut Vec<u64>,
++    keys: Vec<(u64, M)>,
+     delay: Duration,
+     sender: &mut S,
+ ) -> Result<()> {
+     release_held_modifier(held_modifier, sender).await?;
+-    for (usage, modifier) in keys {
+-        if let Some(modifier) = modifier {
+-            *held_modifier = Some(modifier);
+-            sender.send_key(modifier, ButtonState::Down).await?;
+-            let r = async {
+-                sender.send_key(usage, ButtonState::Down).await?;
+-                sender.send_key(usage, ButtonState::Up).await
+-            }
+-            .await;
+-            let up = sender.send_key(modifier, ButtonState::Up).await;
+-            if up.is_ok() {
+-                *held_modifier = None;
++    // collected first: the caller's iterators needn't live across an await
++    let keys: Vec<(u64, Vec<u64>)> = keys.into_iter().map(|(usage, m)| (usage, m.into_iter().collect())).collect();
++    for (i, (usage, modifiers)) in keys.into_iter().enumerate() {
++        if i > 0 && !delay.is_zero() {
++            tokio::time::sleep(delay).await;
++        }
++        let sent = async {
++            for modifier in modifiers {
++                held_modifier.push(modifier);
++                sender.send_key(modifier, ButtonState::Down).await?;
+             }
+-            r?;
+-            up?;
+-        } else {
+             sender.send_key(usage, ButtonState::Down).await?;
+-            sender.send_key(usage, ButtonState::Up).await?;
+-        }
+-        if !delay.is_zero() {
+-            tokio::time::sleep(delay).await;
++            sender.send_key(usage, ButtonState::Up).await
+         }
++        .await;
++        let released = release_held_modifier(held_modifier, sender).await;
++        sent?;
++        released?;
+     }
+     Ok(())
+ }
+@@ -1279,7 +1266,7 @@ mod tests {
+     #[test]
+     fn close_cleanup_releases_held_modifier_and_distinguishes_confirmed_vs_tentative_contact() {
+         let mut tentative_only =
+-            InputRecovery { contact: None, tentative_contact: Some((120, 340)), held_modifier: Some(KEY_LEFT_SHIFT) };
++            InputRecovery { contact: None, tentative_contact: Some((120, 340)), held_modifier: vec![KEY_LEFT_SHIFT] };
+         assert_eq!(tentative_only.confirmed_contact(), None, "lost_contact must ignore tentative_contact");
+         assert_eq!(
+             tentative_only.take_close_actions(),
+@@ -1290,12 +1277,16 @@ mod tests {
+         let mut both = InputRecovery {
+             contact: Some((500, 600)),
+             tentative_contact: Some((120, 340)),
+-            held_modifier: Some(KEY_LEFT_GUI),
++            held_modifier: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI],
+         };
+         assert_eq!(both.confirmed_contact(), Some((500, 600)));
+         assert_eq!(
+             both.take_close_actions(),
+-            vec![CloseAction::ReleaseModifier(KEY_LEFT_GUI), CloseAction::LiftFinger(500, 600)]
++            vec![
++                CloseAction::ReleaseModifier(KEY_LEFT_GUI),
++                CloseAction::ReleaseModifier(KEY_LEFT_SHIFT),
++                CloseAction::LiftFinger(500, 600)
++            ]
+         );
+         assert_eq!(both, InputRecovery::default());
+     }
+@@ -1333,7 +1324,7 @@ mod tests {
+     #[tokio::test]
+     async fn a_key_under_option_holds_option_only_around_it() {
+         const KEY_Q: u64 = 0x14;
+-        let mut held = None;
++        let mut held = Vec::new();
+         let mut events = Vec::new();
+         let mut sender = FnKey(|usage, state| {
+             events.push((usage, state));
+@@ -1342,7 +1333,7 @@ mod tests {
+         send_chords_with(&mut held, vec![(KEY_Q, Some(KEY_LEFT_ALT)), (KEY_Q, None)], Duration::ZERO, &mut sender)
+             .await
+             .unwrap();
+-        assert_eq!(held, None);
++        assert!(held.is_empty());
+         let down = |events: &[(u64, ButtonState)]| -> Vec<(u64, bool)> {
+             events.iter().map(|(u, s)| (*u, matches!(s, ButtonState::Down))).collect()
+         };
+@@ -1351,7 +1342,7 @@ mod tests {
+             [(KEY_LEFT_ALT, true), (KEY_Q, true), (KEY_Q, false), (KEY_LEFT_ALT, false), (KEY_Q, true), (KEY_Q, false)]
+         );
+ 
+-        let mut held = None;
++        let mut held = Vec::new();
+         let mut events = Vec::new();
+         let mut sender = FnKey(|usage, state| {
+             events.push((usage, state));
+@@ -1363,7 +1354,7 @@ mod tests {
+         assert!(
+             send_chords_with(&mut held, vec![(KEY_Q, Some(KEY_LEFT_ALT))], Duration::ZERO, &mut sender).await.is_err()
+         );
+-        assert_eq!(held, None, "Option was let go after the failed key");
++        assert!(held.is_empty(), "Option was let go after the failed key");
+         assert_eq!(down(&events).last(), Some(&(KEY_LEFT_ALT, false)));
+     }
+ 
+@@ -1376,7 +1367,7 @@ mod tests {
+         const KEY_B: u64 = 0x05;
+ 
+         // Case 1: failure on shifted key Down -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
+-        let mut held = None;
++        let mut held = Vec::new();
+         let mut events = Vec::new();
+         let mut sender = FnKey(|usage, state| {
+             events.push((usage, state));
+@@ -1387,7 +1378,7 @@ mod tests {
+         });
+         let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
+         assert!(err.to_string().contains("key down failed"));
+-        assert_eq!(held, None, "successful compensating Shift Up clears held_modifier");
++        assert!(held.is_empty(), "successful compensating Shift Up clears held_modifier");
+         assert!(
+             matches!(
+                 events.as_slice(),
+@@ -1397,7 +1388,7 @@ mod tests {
+         );
+ 
+         // Case 2: failure on shifted key Up -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
+-        let mut held = None;
++        let mut held = Vec::new();
+         let mut events = Vec::new();
+         let mut sender = FnKey(|usage, state| {
+             events.push((usage, state));
+@@ -1408,7 +1399,7 @@ mod tests {
+         });
+         let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
+         assert!(err.to_string().contains("key up failed"));
+-        assert_eq!(held, None);
++        assert!(held.is_empty());
+         assert!(
+             matches!(
+                 events.as_slice(),
+@@ -1437,13 +1428,13 @@ mod tests {
+                 Ok(())
+             }
+         }
+-        let mut held = None;
++        let mut held = Vec::new();
+         let mut pend = PendOn { target_usage: KEY_A, events: Vec::new() };
+         {
+             let fut = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut pend);
+             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+         }
+-        assert_eq!(held, Some(KEY_LEFT_SHIFT), "cancelled shifted key must leave KEY_LEFT_SHIFT in held_modifier");
++        assert_eq!(held, [KEY_LEFT_SHIFT], "cancelled shifted key must leave KEY_LEFT_SHIFT in held_modifier");
+         assert!(matches!(pend.events.as_slice(), [(KEY_LEFT_SHIFT, ButtonState::Down), (KEY_A, ButtonState::Down)]));
+ 
+         let mut follow = Vec::new();
+@@ -1452,7 +1443,7 @@ mod tests {
+             Ok(())
+         });
+         send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
+-        assert_eq!(held, None);
++        assert!(held.is_empty());
+         assert!(
+             matches!(
+                 follow.as_slice(),
+@@ -1462,13 +1453,13 @@ mod tests {
+         );
+ 
+         // Case 4: future cancelled during `command_shortcut` after `KEY_LEFT_GUI Down` -> next call releases Cmd first.
+-        let mut held = None;
++        let mut held = Vec::new();
+         let mut pend_cmd = PendOn { target_usage: KEY_V, events: Vec::new() };
+         {
+             let fut = send_command_shortcut_with(&mut held, KEY_V, &mut pend_cmd);
+             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
+         }
+-        assert_eq!(held, Some(KEY_LEFT_GUI), "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");
++        assert_eq!(held, [KEY_LEFT_GUI], "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");
+ 
+         let mut follow_cmd = Vec::new();
+         let mut next_sender = FnKey(|usage, state| {
+@@ -1476,7 +1467,7 @@ mod tests {
+             Ok(())
+         });
+         send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
+-        assert_eq!(held, None);
++        assert!(held.is_empty());
+         assert!(
+             matches!(
+                 follow_cmd.as_slice(),
+@@ -1485,4 +1476,75 @@ mod tests {
+             "next send_keys must release leftover Cmd first: {follow_cmd:?}"
+         );
+     }
++
++    /// Cmd+Shift+Z and the like: modifiers down in order and up in reverse, `delay` only between chords. An error lets
++    /// go of all of them at once; what couldn't be let go, or was cancelled, goes up with the next call or the close
++    #[tokio::test(start_paused = true)]
++    async fn a_chord_holds_all_its_modifiers_and_lets_go_of_them() {
++        const KEY_Z: u64 = 0x1D;
++        const GAP: Duration = Duration::from_millis(4);
++        let down = |events: &[(u64, ButtonState)]| -> Vec<(u64, bool)> {
++            events.iter().map(|(u, s)| (*u, matches!(s, ButtonState::Down))).collect()
++        };
++        let chord = || (KEY_Z, vec![KEY_LEFT_GUI, KEY_LEFT_SHIFT]);
++
++        let mut held = Vec::new();
++        let mut events = Vec::new();
++        let mut sender = FnKey(|usage, state| {
++            events.push((usage, state));
++            Ok(())
++        });
++        let started = tokio::time::Instant::now();
++        send_chords_with(&mut held, vec![chord()], GAP, &mut sender).await.unwrap();
++        assert_eq!(started.elapsed(), Duration::ZERO, "no wait after the last chord");
++        send_chords_with(&mut held, vec![(KEY_Z, vec![]); 3], GAP, &mut sender).await.unwrap();
++        assert_eq!(started.elapsed(), 2 * GAP);
++        assert!(held.is_empty());
++        assert_eq!(
++            down(&events)[..6],
++            [
++                (KEY_LEFT_GUI, true),
++                (KEY_LEFT_SHIFT, true),
++                (KEY_Z, true),
++                (KEY_Z, false),
++                (KEY_LEFT_SHIFT, false),
++                (KEY_LEFT_GUI, false)
++            ]
++        );
++
++        // the key fails, and so does letting go of Shift: Command is let go all the same, Shift stays recorded
++        let mut events = Vec::new();
++        let mut sender = FnKey(|usage, state| {
++            events.push((usage, state));
++            match (usage, state) {
++                (KEY_Z, ButtonState::Down) => Err(DeviceError::Idevice("key down failed".into())),
++                (KEY_LEFT_SHIFT, ButtonState::Up) => Err(DeviceError::Idevice("shift up failed".into())),
++                _ => Ok(()),
++            }
++        });
++        let err = send_chords_with(&mut held, vec![chord()], GAP, &mut sender).await.unwrap_err();
++        assert!(err.to_string().contains("key down failed"), "{err}");
++        assert_eq!(down(&events)[3..], [(KEY_LEFT_SHIFT, false), (KEY_LEFT_GUI, false)]);
++        assert_eq!(held, [KEY_LEFT_SHIFT]);
++
++        // cancelled with both down: the close lets go of them in reverse
++        struct Stuck;
++        impl KeySender for Stuck {
++            async fn send_key(&mut self, usage: u64, _state: ButtonState) -> Result<()> {
++                if usage == KEY_Z {
++                    std::future::pending::<()>().await;
++                }
++                Ok(())
++            }
++        }
++        let mut rec = InputRecovery::default();
++        let mut stuck = Stuck;
++        let sending = send_chords_with(&mut rec.held_modifier, vec![chord()], GAP, &mut stuck);
++        assert!(tokio::time::timeout(Duration::from_millis(20), sending).await.is_err());
++        assert_eq!(
++            rec.take_close_actions(),
++            [CloseAction::ReleaseModifier(KEY_LEFT_SHIFT), CloseAction::ReleaseModifier(KEY_LEFT_GUI)]
++        );
++        assert_eq!(rec, InputRecovery::default());
++    }
+ }
 diff --git a/crates/ictl-mcp/src/result.rs b/crates/ictl-mcp/src/result.rs
 index 9e8b57f..c3e8c48 100644
 --- a/crates/ictl-mcp/src/result.rs
@@ -47,22 +581,57 @@ index 9e8b57f..c3e8c48 100644
          | Request::SelectDevice { .. }
          | Request::InstallApp { .. }
 diff --git a/crates/ictl-protocol/src/request.rs b/crates/ictl-protocol/src/request.rs
-index 4b9a40f..2ba6d90 100644
+index 4b9a40f..d08aa7a 100644
 --- a/crates/ictl-protocol/src/request.rs
 +++ b/crates/ictl-protocol/src/request.rs
-@@ -219,6 +219,11 @@ pub enum Request {
+@@ -114,6 +114,34 @@ fn is_one(n: &u32) -> bool {
+ /// [`Request::TapSequence`] 一个手势最多点几个点（同 `iphone_batch` 最多几步）
+ pub const MAX_SEQUENCE_POINTS: usize = 20;
+ 
++/// [`Request::Keys`]: most chords in one request, so a batch can't hold the device for long
++pub const MAX_KEYS: usize = 64;
++
++/// One key press of [`Request::Keys`], as usages of the HID Keyboard/Keypad page (0x07): the modifiers go down in
++/// order, the key down and up, the modifiers up in reverse. Always the whole chord, never a separate down or up: a
++/// client that crashes or loses focus can't leave a key held
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct KeyChord {
++    pub key: u64,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub modifiers: Vec<u64>,
++}
++
++impl KeyChord {
++    /// Left Control (0xE0) to right Command (0xE7)
++    const MODIFIERS: std::ops::RangeInclusive<u64> = 0xE0..=0xE7;
++
++    /// Whether the usages name keys (below 0x04 are error codes, above 0xE7 is reserved) and no key is there twice
++    pub fn is_valid(&self) -> bool {
++        (0x04..=0xE7).contains(&self.key)
++            && self
++                .modifiers
++                .iter()
++                .enumerate()
++                .all(|(i, m)| Self::MODIFIERS.contains(m) && *m != self.key && !self.modifiers[..i].contains(m))
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "snake_case")]
+ pub enum TouchPhase {
+@@ -219,6 +247,11 @@ pub enum Request {
          #[serde(default)]
          y: f64,
      },
-+    /// Keys pressed one after another as on a hardware keyboard: (HID usage, usage of the modifier held with it).
-+    /// Nothing is pasted or read back, so it is as fast as [`Self::Touch`]
++    /// Keys pressed one after another as on a hardware keyboard, 1 to [`MAX_KEYS`]. Nothing is pasted or read back, so
++    /// it is as fast as [`Self::Touch`]; like it, over CoreDevice HID (iOS 27 and later)
 +    Keys {
-+        keys: Vec<(u64, Option<u64>)>,
++        keys: Vec<KeyChord>,
 +    },
      ListApps {
          include_system: bool,
      },
-@@ -523,6 +528,7 @@ impl Request {
+@@ -523,6 +556,7 @@ impl Request {
              | Self::ReplaceText { .. }
              | Self::PressButton { .. }
              | Self::Touch { .. }
@@ -71,18 +640,20 @@ index 4b9a40f..2ba6d90 100644
              | Self::TerminateApp { .. }
              | Self::OpenUrl { .. }
 diff --git a/crates/ictl-protocol/src/tests.rs b/crates/ictl-protocol/src/tests.rs
-index 5a80369..aef9040 100644
+index 2a3cdd9..e5cb12a 100644
 --- a/crates/ictl-protocol/src/tests.rs
 +++ b/crates/ictl-protocol/src/tests.rs
-@@ -316,6 +316,7 @@ fn all_request_variant_samples() -> Vec<Request> {
+@@ -316,6 +316,9 @@ fn all_request_variant_samples() -> Vec<Request> {
          Request::ReplaceText { text: "world".into(), submit: false },
          Request::PressButton { button: "home".into() },
          Request::Touch { phase: TouchPhase::Move, x: 5.0, y: 6.0 },
-+        Request::Keys { keys: vec![(0x04, Some(0xE1)), (0x2A, None)] },
++        Request::Keys {
++            keys: vec![KeyChord { key: 0x04, modifiers: vec![0xE1, 0xE3] }, KeyChord { key: 0x2A, modifiers: vec![] }],
++        },
          Request::ListApps { include_system: false },
          Request::LaunchApp { app: "com.apple.Preferences".into() },
          Request::TerminateApp { app: "com.apple.Preferences".into() },
-@@ -389,6 +390,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
+@@ -389,6 +392,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
              Request::ReplaceText { .. } => "replace_text",
              Request::PressButton { .. } => "press_button",
              Request::Touch { .. } => "touch",
@@ -90,7 +661,7 @@ index 5a80369..aef9040 100644
              Request::ListApps { .. } => "list_apps",
              Request::LaunchApp { .. } => "launch_app",
              Request::TerminateApp { .. } => "terminate_app",
-@@ -441,7 +443,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
+@@ -441,7 +445,7 @@ fn all_request_variants_keep_stable_wire_op_names() {
          let roundtrip: Request = serde_json::from_str(&wire).unwrap();
          assert_eq!(&roundtrip, req, "round-trip mismatch for op={want_op}");
      }
@@ -99,7 +670,7 @@ index 5a80369..aef9040 100644
  }
  
  #[test]
-@@ -1068,7 +1070,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
+@@ -1068,7 +1072,7 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
      };
  
      let cases = all_request_variant_samples();
@@ -108,6 +679,38 @@ index 5a80369..aef9040 100644
  
      for req in cases {
          let env = RequestEnvelope::new(req.clone(), full_meta.clone());
+@@ -1081,3 +1085,13 @@ fn all_request_variants_round_trip_through_envelope_with_all_meta_fields() {
+         assert_eq!(old_meta, full_meta);
+     }
+ }
++
++/// Clients outside this repository write this by hand: the modifiers are optional, and left out when there are none
++#[test]
++fn keys_keep_their_wire_shape() {
++    let wire = r#"{"op":"keys","keys":[{"key":4,"modifiers":[225,227]},{"key":42}]}"#;
++    let req: Request = serde_json::from_str(wire).unwrap();
++    let chord = |key, modifiers: &[u64]| KeyChord { key, modifiers: modifiers.to_vec() };
++    assert_eq!(req, Request::Keys { keys: vec![chord(4, &[225, 227]), chord(42, &[])] });
++    assert_eq!(serde_json::to_string(&req).unwrap(), wire);
++}
+diff --git a/crates/ictl-tasks/src/lib.rs b/crates/ictl-tasks/src/lib.rs
+index b03ecdb..eb20655 100644
+--- a/crates/ictl-tasks/src/lib.rs
++++ b/crates/ictl-tasks/src/lib.rs
+@@ -661,6 +661,13 @@ impl Tasks {
+                     "The user manages Wi-Fi access on the host"
+                 )));
+             }
++            // a batch with Cmd-H or Return in it could leave the task's apps or confirm something halfway, unchecked
++            if matches!(req, Request::Keys { .. }) {
++                return Err(refuse(ictl_l10n::tr!(
++                    "实时按键只用于用户自己的键盘，任务里请用输入文字的工具",
++                    "Live key presses are for the user's own keyboard; a task types text with the typing tool"
++                )));
++            }
+             let mut waited = false;
+             loop {
+                 waited |= task.wait_running(gone).await?;
 diff --git a/crates/ictl-tasks/src/scope.rs b/crates/ictl-tasks/src/scope.rs
 index 5f26af8..700bca8 100644
 --- a/crates/ictl-tasks/src/scope.rs
@@ -120,3 +723,28 @@ index 5f26af8..700bca8 100644
          | Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. } => Some(Check::Foreground),
          Request::WebEval { .. } => Some(Check::Page),
          Request::InstallApp { path } => Some(Check::AlwaysWhenScoped {
+diff --git a/crates/ictl-tasks/src/tests.rs b/crates/ictl-tasks/src/tests.rs
+index 2f34bb2..4cd92ec 100644
+--- a/crates/ictl-tasks/src/tests.rs
++++ b/crates/ictl-tasks/src/tests.rs
+@@ -93,6 +93,20 @@ async fn the_task_goes_to_its_own_device() {
+     assert!(admit(&ts, &select, Some(&t.token)).await.is_err());
+ }
+ 
++/// Raw keys aren't checked against the task's apps or for sensitive buttons key by key: only the user's keyboard sends
++/// them
++#[tokio::test]
++async fn a_task_cannot_send_live_keys() {
++    let ts = tasks();
++    let keys = Request::Keys { keys: vec![ictl_protocol::KeyChord { key: 0x0B, modifiers: vec![0xE3] }] };
++    assert!(matches!(admit(&ts, &keys, None).await, Ok((Admission::Free, _))));
++    let t = open(&ts);
++    assert!(admit(&ts, &keys, Some(&t.token)).await.is_err());
++    assert!(message(admit(&ts, &keys, None).await).contains(&t.id), "nor anyone else while it runs");
++    t.control("takeover", None, false, None, None).unwrap();
++    assert!(matches!(admit(&ts, &keys, None).await, Ok((Admission::Supervisor(_), _))), "the user took over");
++}
++
+ #[tokio::test]
+ async fn only_the_user_can_revoke_wifi_while_a_task_runs() {
+     let ts = tasks();
