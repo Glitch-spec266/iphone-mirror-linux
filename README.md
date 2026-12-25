@@ -2,6 +2,10 @@
 
 Your iPhone in a window on Linux, with mouse, trackpad and keyboard. It connects by itself and works with iOS 27. No Mac, no jailbreak, no app on the phone.
 
+![Demo: the window connects to the phone, scrolls a Wikipedia page, then "linux mascot" is typed on the computer's keyboard and Tux comes up](docs/demo.gif)
+
+*Real recording. The wait while it connects, about 8 seconds here, is shortened.*
+
 - **Connects by itself.** It opens Control Center, picks this computer and enters the PIN. You only unlock the phone.
 - **60 fps picture and sound** over AirPlay.
 - **Live touch.** Drag, scroll and swipe with the mouse or two fingers on the trackpad.
