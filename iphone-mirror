@@ -87,6 +87,7 @@ def build_uxplay_command(ux_bin: str, airplay_name: str, port: int, pin: str) ->
         "-reg", str(DATA_DIR / "uxplay.register"),
         "-key", str(DATA_DIR / "uxplay.pem"),
         "-fps", "60",
+        "-vsync", "no",  # play sound as it arrives: timed, it comes too late for Bluetooth's delay and is all dropped
         "-vrtp", f"config-interval=1 mtu=60000 ! udpsink host=127.0.0.1 port={port} sync=false",
     ]
 

@@ -101,6 +101,7 @@ def test_mirror_uxplay_pin_command_and_indicator(tmp_path: Path) -> None:
     assert "-pin" in cmd
     assert cmd[cmd.index("-pin") + 1] == pin
     assert "-reg" in cmd and "-key" in cmd  # a phone that gave the PIN once is remembered
+    assert cmd[cmd.index("-vsync") + 1] == "no"  # else Bluetooth headphones stay silent
     assert "● Mirroring" in mirror_path.read_text(encoding="utf-8")
 
     kept = tmp_path / "data" / "uxplay.pin"
