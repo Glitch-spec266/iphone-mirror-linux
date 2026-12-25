@@ -6,14 +6,13 @@ set -euo pipefail
 
 # UxPlay after 1.73.7: that release refuses every PIN from iOS 27.
 UXPLAY_COMMIT=026f9ba0a59d41002958e32f594c50d4be12c687
-# iphone-control v0.5.3
-CONTROL_COMMIT=a09141f2657dbf195b84b587d6fbcf67d52fc949
+# iphone-control after 0.5.5: that release has no live typing yet.
+CONTROL_COMMIT=29de9b15a979c357a70241d8a355009f275c80e5
 VIDEO_BUFFER=4194304
 
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 data="${XDG_DATA_HOME:-$HOME/.local/share}/iphone-mirror"
 bin="$HOME/.local/bin"
-patch="$here/patches/iphone-control-keys.patch"
 
 live_typing=1
 case "${1:-}" in
@@ -72,15 +71,13 @@ fi
 
 if [ "$live_typing" = 1 ]; then
     say "iphone-control with live typing (touches and keys; the first build takes about 8 minutes)"
-    version="$CONTROL_COMMIT $(sha256sum <"$patch" | cut -c1-16)"
-    if built iphone-control "$version"; then
+    if built iphone-control "$CONTROL_COMMIT"; then
         echo "Already built."
     else
         fetch https://github.com/Derrors/iphone-control "$CONTROL_COMMIT" "$build/iphone-control"
-        git -C "$build/iphone-control" apply "$patch"
         (cd "$build/iphone-control" && cargo build --release --locked -j "$jobs" -p iphone-control)
         install -m755 "$build/iphone-control/target/release/iphone-control" "$data/bin/iphone-control"
-        echo "$version" >"$data/bin/iphone-control.version"
+        echo "$CONTROL_COMMIT" >"$data/bin/iphone-control.version"
     fi
     if systemctl --user cat iphone-control.service >/dev/null 2>&1; then
         # Yours stays installed; this makes its service run the build with live typing.

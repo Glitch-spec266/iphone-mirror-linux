@@ -99,7 +99,7 @@ If the installer also set up `iphone-control` for you, run `iphone-control servi
 This app is the window and the automatic connection. The hard parts are the work of others:
 
 - [UxPlay](https://github.com/FDH2/UxPlay) (GPL-3.0) receives AirPlay. The installer downloads its source and builds it as a separate program. A build newer than 1.73.7 is needed, because that release refuses PINs from iOS 27.
-- [iphone-control](https://github.com/Derrors/iphone-control) (MIT) sends touches and keys. The installer builds version 0.5.3 with [one small patch](patches/iphone-control-keys.patch) for live typing.
+- [iphone-control](https://github.com/Derrors/iphone-control) (MIT) sends touches and keys. The installer builds a version newer than 0.5.5, because live typing was [added after that release](https://github.com/Derrors/iphone-control/pull/437).
 
 Not affiliated with Apple. iPhone and AirPlay are trademarks of Apple Inc.
 

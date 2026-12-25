@@ -284,11 +284,11 @@ def phone_op(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def takes_keys() -> bool:
-    """Whether the service has live keys (patches/iphone-control-keys.patch); the stock one can only paste text."""
+    """Whether the service has live keys (iphone-control after 0.5.5); an older one can only paste text."""
     try:
         phone_op({"op": "keys", "keys": [{"key": 0}]})  # no such key: refused, and nothing is pressed
     except RuntimeError as exc:
-        return "malformed request" not in str(exc)  # stock, or built with the first version of the patch
+        return "malformed request" not in str(exc)  # 0.5.5 or older, or built with the first version of our patch
     return True
 
 
