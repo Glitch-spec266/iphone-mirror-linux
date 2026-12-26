@@ -15,6 +15,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -25,6 +26,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from agent_cursor import make_agent_cursor
 from iphone_control_client import (
     DATA_DIR,
     IphoneControlMcpClient,
@@ -32,6 +34,7 @@ from iphone_control_client import (
     go_home,
     RecentApps,
     TwoFingerSwipe,
+    agent_socket,
     find_program,
     hardware_key,
     parse_dimensions_from_text,
@@ -43,7 +46,7 @@ from iphone_control_client import (
 )
 
 
-APP_ID = "io.github.glitch_spec266.IphoneMirror"
+APP_ID = os.environ.get("IPHONE_MIRROR_APP_ID") or "io.github.glitch_spec266.IphoneMirror"  # own window rules can ask for another
 VIDEO_BUFFER = 4194304  # needs net.core.rmem_max at least this large, install.sh sets it
 
 
@@ -190,6 +193,8 @@ def run_gui(backend: str, app_to_launch: str | None, airplay_name: str) -> int:
             self.message.set_valign(Gtk.Align.CENTER)
             self.message.set_can_target(False)
             overlay.add_overlay(self.message)
+            self.agent = make_agent_cursor(lambda: (self.content_w, self.content_h))
+            overlay.add_overlay(self.agent)
 
             # Says at all times that the phone is on screen here.
             strip = self.strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2, css_classes=["strip"])
@@ -282,10 +287,48 @@ def run_gui(backend: str, app_to_launch: str | None, airplay_name: str) -> int:
         def _start_backends(self) -> bool:
             threading.Thread(target=self._init_mcp, daemon=True).start()
             threading.Thread(target=self._watch_apps, daemon=True).start()
+            threading.Thread(target=self._listen_for_agent, daemon=True).start()
             if backend == "airplay":
                 self._start_uxplay_pipeline()
             else:
                 self._poll_timer = GLib.timeout_add(350, self._poll_screenshot_tick)
+            return False
+
+        def _listen_for_agent(self) -> None:
+            path = agent_socket()
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.unlink(missing_ok=True)
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(str(path))
+            server.listen()
+            while True:
+                conn, _ = server.accept()
+                threading.Thread(target=self._follow_agent, args=(conn,), daemon=True).start()
+
+        def _follow_agent(self, conn: socket.socket) -> None:
+            try:
+                for line in conn.makefile():
+                    event = json.loads(line)
+                    if event["do"] != "hello":
+                        GLib.idle_add(self._show_agent, event)
+                        continue
+                    while not self._closing and not (self.mcp and self._ready and self._frames):
+                        time.sleep(0.1)
+                    conn.sendall(json.dumps({"w": self.screen_w, "h": self.screen_h}).encode() + b"\n")
+            except (OSError, ValueError, KeyError) as exc:
+                print(f"iphone-mirror: agent: {exc!r}", file=sys.stderr)
+            finally:
+                conn.close()
+                GLib.idle_add(self._show_agent, {"do": "leave"})
+
+        def _show_agent(self, event: dict[str, Any]) -> bool:
+            if event["do"] == "say":
+                self._show_status(f"◆ {event['text']}")
+            elif event["do"] == "leave":
+                self._show_status("● Mirroring")
+            if "x" in event:
+                event["x"], event["y"] = event["x"] / self.screen_w, event["y"] / self.screen_h
+            self.agent.show_event(event)
             return False
 
         def _init_mcp(self) -> None:
@@ -569,6 +612,7 @@ def run_gui(backend: str, app_to_launch: str | None, airplay_name: str) -> int:
 
         def _on_close(self, *_args: Any) -> bool:
             self._closing = True
+            agent_socket().unlink(missing_ok=True)
             if self._poll_timer:
                 GLib.source_remove(self._poll_timer)
                 self._poll_timer = 0

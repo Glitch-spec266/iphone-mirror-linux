@@ -3,19 +3,29 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "iphone-mirror"
+
+
+def agent_socket() -> Path:
+    """Where the window listens for what an AI agent is doing. Only this user can reach it."""
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or DATA_DIR) / "iphone-mirror" / "agent.sock"
 
 
 def find_program(name: str) -> str | None:
@@ -266,16 +276,87 @@ class IphoneControlMcpClient:
         return self.call_tool("iphone_launch_app", {"app": app})
 
 
+def service_socket() -> Path:
+    """Where the iphone-control service listens; the same rule as its own."""
+    if own := os.environ.get("ICTL_SOCKET"):
+        return Path(own)
+    if runtime := os.environ.get("XDG_RUNTIME_DIR"):
+        return Path(runtime) / "iphone-control" / "ctl.sock"
+    if sys.platform == "linux":
+        return Path(f"/run/user/{os.getuid()}/iphone-control/ctl.sock")
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "iphone-control" / "ctl.sock"
+
+
+def pipe_name(path: Path) -> str:
+    """On Windows the service listens on a named pipe, named after the path the socket would have."""
+    return "\\\\.\\pipe\\ictl-" + hashlib.sha256(os.path.abspath(path).lower().encode()).hexdigest()
+
+
+def trusted_owner(handle: int) -> bool:
+    """Whether a pipe belongs to this user, Windows itself or the administrators; anyone may make a pipe of that name first."""
+    import ctypes
+    from ctypes import wintypes
+
+    api, kernel = ctypes.WinDLL("advapi32", use_last_error=True), ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    owner, descriptor, name, mine = ctypes.c_void_p(), ctypes.c_void_p(), wintypes.LPWSTR(), wintypes.BOOL()
+    kernel_object, owner_only = 6, 1
+    if api.GetSecurityInfo(wintypes.HANDLE(handle), kernel_object, owner_only, ctypes.byref(owner), None, None, None, ctypes.byref(descriptor)):
+        return False
+    try:
+        if not api.ConvertSidToStringSidW(owner, ctypes.byref(name)):
+            return False
+        sid = name.value
+        kernel.LocalFree(ctypes.cast(name, ctypes.c_void_p))
+        return sid in ("S-1-5-18", "S-1-5-32-544") or bool(api.CheckTokenMembership(None, owner, ctypes.byref(mine)) and mine.value)
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+def open_pipe(name: str) -> io.FileIO:
+    import _winapi
+    import msvcrt
+
+    identify_only = 0x110000  # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: the other end can't act as this user
+    until = time.monotonic() + 5
+    while True:
+        try:
+            handle = _winapi.CreateFile(name, _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, 0, 0, _winapi.OPEN_EXISTING, identify_only, 0)
+            break
+        except OSError as exc:
+            if exc.winerror != _winapi.ERROR_PIPE_BUSY or time.monotonic() > until:
+                raise
+            time.sleep(0.02)
+    if not trusted_owner(handle):
+        _winapi.CloseHandle(handle)
+        raise PermissionError(f"{name} belongs to another user")
+    return io.FileIO(msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY), "r+")
+
+
+@contextlib.contextmanager
+def service_stream(request: dict[str, Any], timeout: float | None = None) -> Iterator[tuple[dict[str, Any], Callable[[int], bytes]]]:
+    """Ask the iphone-control service something: its answer, and a way to read what follows it."""
+    line = (json.dumps({**request, "lang": "en"}) + "\n").encode()
+    if sys.platform == "win32":
+        # shortcut: no timeout on a pipe; the service answers or closes it
+        with open_pipe(pipe_name(service_socket())) as pipe:
+            pipe.write(line)
+            reply = io.BufferedReader(pipe, 1 << 16)
+            yield json.loads(reply.readline() or b"{}"), reply.read1
+        return
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(service_socket()))
+        sock.sendall(line)
+        with sock.makefile("rb", 1 << 16) as reply:
+            yield json.loads(reply.readline() or b"{}"), reply.read1
+
+
 def phone_op(request: dict[str, Any]) -> dict[str, Any]:
     """One request straight to the iphone-control service, without the waiting that its MCP tools add."""
-    path = os.environ.get("ICTL_SOCKET") or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "iphone-control", "ctl.sock")
     try:
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(10)
-            sock.connect(path)
-            sock.sendall((json.dumps({**request, "lang": "en", "cancel_on_close": True}) + "\n").encode())
-            with sock.makefile("rb") as reply:
-                answer = json.loads(reply.readline() or b"{}")
+        with service_stream({**request, "cancel_on_close": True}, timeout=10) as (answer, _):
+            pass
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"the phone service did not answer: {exc}") from exc
     if answer.get("kind") != "text":

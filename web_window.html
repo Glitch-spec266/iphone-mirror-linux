@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>iPhone</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: #000; color: #eee; font: 14px system-ui, sans-serif; overflow: hidden; }
+  main { position: relative; flex: 1; min-height: 0; }
+  canvas { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%; }
+  #note { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; }
+  #says { padding: 8px 12px; color: #aaa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+</style>
+<main><canvas id="screen"></canvas><canvas id="over"></canvas><p id="note" role="status">Connecting to your iPhone...</p></main>
+<div id="says" role="status">&nbsp;</div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id), screen_ = $('screen'), over = $('over'), pen = over.getContext('2d');
+const still = matchMedia('(prefers-reduced-motion: reduce)');
+const note = text => { $('note').textContent = text; $('note').hidden = !text; $('note').style.display = text ? '' : 'none'; };
+
+// The agent's pointer. Places are 0 to 1 on the phone's screen, times are milliseconds.
+const p = { shown: false, from: [.5, .5], to: [.5, .5], began: 0, lasts: 0, down: 0, hold: 0, ripples: [], scroll: null, until: 0 };
+let points = [393, 852], drawing = false;
+const at = now => { const t = p.lasts ? Math.min(1, Math.max(0, (now - p.began) / p.lasts)) : 1, e = 1 - (1 - t) ** 3; return p.from.map((a, i) => a + (p.to[i] - a) * e); };
+const spot = e => [e.x / points[0], e.y / points[1]];
+function act(e) {
+  const now = performance.now();
+  if (e.do === 'hello') return;
+  if (e.do === 'say') { $('says').textContent = e.text; return; }
+  const here = at(now);
+  Object.assign(p, { shown: true, from: here, to: here, lasts: 0, down: 0, hold: 0, until: Math.min(p.until, now) });
+  if (e.do === 'move' || (e.do === 'swipe' && e.hold)) {
+    Object.assign(p, { to: spot(e), began: now + (e.hold || 0), lasts: still.matches ? 0 : e.ms });
+    if (e.do === 'swipe') p.down = p.began + e.ms;
+  } else if (e.do === 'swipe') {
+    const [x, y] = spot(e), dx = x - here[0], dy = y - here[1];
+    Object.assign(p, { scroll: Math.abs(dx) > Math.abs(dy) ? [dx > 0 ? -1 : 1, 0] : [0, dy > 0 ? -1 : 1], began: now, until: now + Math.max(300, e.ms) });
+  } else if (e.do === 'tap') {
+    for (let i = 0; i < Math.min(10, e.n || 1); i++) p.ripples.push([now + i * 120, here]);
+    p.down = now + 140;
+  } else if (e.do === 'press') { p.hold = now; p.down = now + e.ms; }
+  else if (e.do === 'search') Object.assign(p, { scroll: [0, e.down ? 1 : -1], began: now, until: Infinity });
+  if (!drawing) { drawing = true; requestAnimationFrame(draw); }
+}
+function draw() {
+  const now = performance.now(), w = over.width, h = over.height, u = w / points[0];
+  pen.clearRect(0, 0, w, h);
+  p.ripples = p.ripples.filter(r => now - r[0] < 500);
+  const color = a => `rgba(255, 92, 54, ${a})`, ring = (x, y, r, a, fill) => { pen.beginPath(); pen.arc(x, y, r * u, 0, 7); pen[fill ? 'fillStyle' : 'strokeStyle'] = color(a); fill ? pen.fill() : pen.stroke(); };
+  pen.lineCap = pen.lineJoin = 'round'; pen.lineWidth = 2.5 * u;
+  for (const [t0, q] of p.ripples) { const t = (now - t0) / 500; if (t >= 0) ring(q[0] * w, q[1] * h, 6 + 26 * (1 - (1 - t) ** 3), 1 - t); }
+  const [nx, ny] = at(now), x = nx * w, y = ny * h, down = now < p.down;
+  if (down) ring(x, y, 11, .35, true);
+  if (p.hold && down) ring(x, y, 11 + 14 * (now - p.hold) / (p.down - p.hold), .9);
+  const flying = p.scroll && now < p.until + 600;
+  if (flying) for (let left = p.began + 160 * Math.max(0, Math.ceil((now - 600 - p.began) / 160)); left <= Math.min(now, p.until); left += 160) {
+    const age = (now - left) / 600, [dx, dy] = p.scroll, far = (26 + 58 * age) * u, k = 9 * u, cx = x + dx * far, cy = y + dy * far;
+    pen.beginPath(); pen.moveTo(cx - dy * k - dx * k, cy - dx * k - dy * k); pen.lineTo(cx, cy); pen.lineTo(cx + dy * k - dx * k, cy + dx * k - dy * k);
+    pen.strokeStyle = color((1 - age) ** .7); pen.stroke();
+  }
+  if (p.shown) {
+    pen.save(); pen.translate(x, y); pen.scale(u * (down ? 1.15 : 1.35), u * (down ? 1.15 : 1.35));
+    pen.beginPath(); pen.moveTo(0, 0); pen.lineTo(6.5, 20); pen.lineTo(10.2, 11.6); pen.lineTo(18.6, 7.9); pen.closePath();
+    pen.lineWidth = 3.5; pen.strokeStyle = '#fff'; pen.stroke(); pen.fillStyle = color(1); pen.fill(); pen.restore();
+  }
+  drawing = Boolean(p.ripples.length || flying || down || now < p.began + p.lasts);
+  if (drawing) requestAnimationFrame(draw);
+}
+
+let seen = false;
+function frame(f) {
+  // The video is padded to whole blocks at the right and the bottom.
+  const scale = Math.max(1, Math.floor(f.displayWidth / points[0])), w = Math.min(f.displayWidth, points[0] * scale), h = Math.min(f.displayHeight, points[1] * scale);
+  if (screen_.width !== w || screen_.height !== h) {
+    for (const c of [screen_, over]) { c.width = w; c.height = h; }
+    if (p.shown && !drawing) { drawing = true; requestAnimationFrame(draw); }
+  }
+  screen_.getContext('2d').drawImage(f, 0, 0, w, h, 0, 0, w, h); f.close();
+  if (!seen) { seen = true; note(''); listen(); }
+}
+function listen() { // only now: the agent waits for the first picture
+  const events = new EventSource('/events');
+  events.onmessage = m => act(JSON.parse(m.data));
+  events.onerror = () => { events.close(); note('The AI is done. You can close this window.'); };
+}
+async function watch() {
+  if (!('VideoDecoder' in window)) return note("This browser can't show the video. Open it in Chrome, Edge or Safari.");
+  const answer = await fetch('/video');
+  if (!answer.ok) return note("The iPhone sends no picture. It needs iOS 27, and has to be unlocked and connected.");
+  points = answer.headers.get('X-Points').split('x').map(Number);
+  const reader = answer.body.getReader();
+  let have = new Uint8Array(0), decoder = null, waiting = true, time = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    const all = new Uint8Array(have.length + value.length); all.set(have); all.set(value, have.length); have = all;
+    while (have.length >= 5) {
+      const kind = have[0], size = new DataView(have.buffer, have.byteOffset).getUint32(1);
+      if (have.length < 5 + size) break;
+      const body = have.subarray(5, 5 + size); have = have.subarray(5 + size);
+      if (kind === 0) {
+        const config = { codec: JSON.parse(new TextDecoder().decode(body)).codec, optimizeForLatency: true };
+        if (!(await VideoDecoder.isConfigSupported(config).catch(() => ({}))).supported) { reader.cancel(); return note("This computer can't decode the iPhone's video (HEVC) in this browser. Try Chrome, Edge or Safari."); }
+        decoder?.close(); decoder = new VideoDecoder({ output: frame, error: () => reader.cancel() }); decoder.configure(config); waiting = true;
+      } else if ((kind === 1 || kind === 2) && decoder?.state === 'configured') {
+        if (kind === 1) waiting = false;
+        if (!waiting) decoder.decode(new EncodedVideoChunk({ type: kind === 1 ? 'key' : 'delta', timestamp: time += 16667, data: body }));
+      }
+    }
+  }
+}
+(async () => { // a lost picture comes back by itself, as long as the agent is there
+  for (let tries = 0; tries < 5; tries++) {
+    const began = performance.now();
+    try { await watch(); } catch { /* connection lost */ }
+    if ($('note').textContent.startsWith('This') || $('note').textContent.startsWith('The AI')) return;
+    if (performance.now() - began > 10000) tries = 0;
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  note('The picture stopped. The AI can go on without it.');
+})();
+</script>
+</html>

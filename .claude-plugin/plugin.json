@@ -1,0 +1,26 @@
+{
+  "name": "iphone",
+  "displayName": "iPhone",
+  "version": "0.1.0",
+  "description": "Let your AI use your iPhone while you watch: live mirror window with the agent's pointer. Linux, macOS and Windows, iOS 27, no jailbreak.",
+  "author": {
+    "name": "Glitch-spec266",
+    "url": "https://github.com/Glitch-spec266"
+  },
+  "homepage": "https://github.com/Glitch-spec266/iphone-mirror-linux",
+  "repository": "https://github.com/Glitch-spec266/iphone-mirror-linux",
+  "license": "MIT",
+  "keywords": [
+    "iphone",
+    "ios",
+    "mirroring",
+    "linux",
+    "mcp"
+  ],
+  "mcpServers": {
+    "iphone": {
+      "command": "uv",
+      "args": ["run", "--no-project", "--script", "${CLAUDE_PLUGIN_ROOT}/iphone-agent"]
+    }
+  }
+}

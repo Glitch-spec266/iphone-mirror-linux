@@ -1,0 +1,15 @@
+{
+  "name": "iphone-mirror-linux",
+  "description": "Your iPhone in a window on Linux, for you and your AI.",
+  "owner": {
+    "name": "Glitch-spec266",
+    "url": "https://github.com/Glitch-spec266"
+  },
+  "plugins": [
+    {
+      "name": "iphone",
+      "description": "Let your AI use your iPhone while you watch it happen.",
+      "source": "./"
+    }
+  ]
+}

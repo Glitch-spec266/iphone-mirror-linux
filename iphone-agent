@@ -1,0 +1,285 @@
+#!/usr/bin/python3
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""Sits between an AI agent and iphone-control (MCP over stdio) and shows each action in the mirror window.
+
+The window opens by itself at the agent's first action. Its pointer travels while the phone is already working, so showing costs no time.
+Without a window everything still works, only unseen.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from agent_cursor import Glide
+from iphone_control_client import agent_socket, find_program, sanitized_env
+
+HERE = Path(__file__).resolve().parent
+# What the window says for each tool. Typed text and addresses are never shown: they can be private.
+SAYS = {
+    "iphone_tap": "Tap",
+    "iphone_tap_element": "Tap",
+    "iphone_long_press": "Hold",
+    "iphone_swipe": "Swipe",
+    "iphone_scroll_collect": "Read the list",
+    "iphone_type_text": "Type",
+    "iphone_press_button": "Press",
+    "iphone_launch_app": "Open",
+    "iphone_terminate_app": "Close",
+    "iphone_open_url": "Open a link",
+    "iphone_screenshot": "Look at the screen",
+    "iphone_list_elements": "Read the screen",
+    "iphone_wait_for": "Wait",
+    "iphone_batch": "Several steps",
+}
+ONLY_LOOKS = {"iphone_screenshot", "iphone_list_elements", "iphone_wait_for"}
+TAPPED = re.compile(r"Tapped [^\n]*?(?:uncovered part at |@)\(([\d.]+),([\d.]+)\)")
+
+
+class Window(Glide):
+    """The mirror window. Showing something must never stop the agent: every failure here is ignored."""
+
+    def __init__(self, path: Path | None = None, command: list[str] | None = None) -> None:
+        self.path = path or agent_socket()
+        self.command = command or [str(HERE / "iphone-mirror")]
+        self.size: tuple[float, float] | None = None
+        self._sock: socket.socket | None = None
+        self._opened = False
+        self._patience = 75.0  # it may still be connecting to the phone; touches now would get in the way of that
+        self._at = (200.0, 400.0)
+
+    def _connect(self) -> bool:
+        if self._sock:
+            return True
+        sock = socket.socket(socket.AF_UNIX)
+        try:
+            sock.connect(str(self.path))
+            sock.settimeout(self._patience)
+            self._patience = 1.0
+            sock.sendall(b'{"do": "hello"}\n')
+            hello = json.loads(sock.makefile().readline())
+            self.size = (hello["w"], hello["h"])
+            sock.settimeout(1)
+        except (OSError, ValueError, KeyError):
+            sock.close()
+            return False
+        self._sock = sock
+        return True
+
+    def open(self) -> None:
+        if self._connect() or self._opened:
+            return
+        self._opened = True  # once: when the user closes it, it stays closed
+        subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        until = time.monotonic() + 15
+        while not self._connect() and time.monotonic() < until:
+            time.sleep(0.2)
+
+    def show(self, do: str, **event: Any) -> None:
+        if not self._sock:
+            return
+        try:
+            self._sock.sendall(json.dumps({"do": do, **event}).encode() + b"\n")
+        except OSError:
+            self._sock.close()
+            self._sock = None
+
+
+class Relay:
+    def __init__(self, server: list[str], window: Window, out: Any = None) -> None:
+        self.window = window
+        self.out = out or sys.stdout
+        self.proc = subprocess.Popen(server, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", env=sanitized_env())
+        self._calls: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._answers: dict[Any, queue.Queue[dict[str, Any]]] = {}
+        self._cancelled: set[Any] = set()
+        self._write = threading.Lock()
+        self._screen: list[dict[str, Any]] = []  # what the agent last read, to point at a name without reading again
+        self.reader = threading.Thread(target=self._read_server, daemon=True)
+        self.reader.start()
+        self.worker = threading.Thread(target=self._work, daemon=True)
+        self.worker.start()
+
+    def run(self, lines: Any) -> None:
+        for line in lines:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            method = msg.get("method")
+            if method == "tools/call":
+                self._calls.put(msg)
+                continue
+            if method == "notifications/cancelled":
+                self._cancelled.add((msg.get("params") or {}).get("requestId"))
+            self._to_server(msg)
+        self._calls.put(None)
+        self.worker.join()
+        self.proc.stdin.close()
+        self.proc.wait(timeout=5)
+        self.reader.join(timeout=5)
+
+    def _to_server(self, msg: dict[str, Any]) -> None:
+        with self._write:
+            self.proc.stdin.write(json.dumps(msg) + "\n")
+            self.proc.stdin.flush()
+
+    def _to_agent(self, msg: dict[str, Any]) -> None:
+        with self._write:
+            self.out.write(json.dumps(msg) + "\n")
+            self.out.flush()
+
+    def _read_server(self) -> None:
+        for line in self.proc.stdout:
+            msg = json.loads(line)
+            key = msg.get("id")
+            if "method" not in msg and key in self._answers:
+                self._answers[key].put(msg)
+                continue
+            self._to_agent(msg)
+        for waiting in list(self._answers.values()):
+            waiting.put({"error": {"code": -32000, "message": "iphone-control ended"}})
+
+    def _ask(self, msg: dict[str, Any], meanwhile: Callable[[Callable[[], bool]], None]) -> dict[str, Any]:
+        """One answer at a time, so actions reach the phone in the order they are shown."""
+        waiting = self._answers[msg["id"]] = queue.Queue()
+        try:
+            self._to_server(msg)
+            meanwhile(lambda: not waiting.empty())
+            while True:
+                try:
+                    return waiting.get(timeout=1)
+                except queue.Empty:
+                    if self.proc.poll() is not None:
+                        return {"error": {"code": -32000, "message": "iphone-control ended"}}
+                    if msg["id"] in self._cancelled:
+                        return {}
+        except OSError as exc:
+            return {"error": {"code": -32000, "message": f"iphone-control ended: {exc}"}}
+        finally:
+            del self._answers[msg["id"]]
+
+    def _work(self) -> None:
+        while (msg := self._calls.get()) is not None:
+            params = msg.get("params") or {}
+            tool, args = params.get("name") or "", params.get("arguments") or {}
+            if tool in SAYS and tool not in ONLY_LOOKS and msg["id"] not in self._cancelled:
+                self._only_the_picture(self.window.open)
+            if msg["id"] in self._cancelled:  # stopped before its turn: do not touch the phone
+                continue
+            if tool == "iphone_batch":
+                msg = {**msg, "params": {**params, "arguments": {**args, "steps": sure_steps(args.get("steps") or [])}}}
+            answer = self._ask(msg, lambda done: self._only_the_picture(self._point, tool, args, done))
+            if msg["id"] not in self._cancelled:
+                self._to_agent({"jsonrpc": "2.0", **answer, "id": msg["id"]})
+            self._only_the_picture(self._after, tool, answer)
+
+    def _only_the_picture(self, show: Callable[..., None], *args: Any) -> None:
+        try:
+            show(*args)
+        except Exception as exc:  # the agent goes on
+            print(f"iphone-agent: {exc!r}", file=sys.stderr)
+
+    def _point(self, tool: str, args: dict[str, Any], done: Callable[[], bool]) -> None:
+        """Show the action while the phone does it."""
+        if tool not in SAYS or not self.window._sock:
+            return
+        what = args.get("text") if tool == "iphone_tap_element" else args.get("app") or args.get("button")
+        self.window.show("say", text=f"{SAYS[tool]} {what}" if what else SAYS[tool])
+        if tool == "iphone_batch":
+            # shortcut: the phone reports only at the end, so the pace is a guess; the answer corrects the last place
+            for step in args.get("steps") or []:
+                self._point(step.get("tool") or "", step, done)
+                until = time.monotonic() + (0 if args.get("one_gesture") else step.get("seconds", 0.25))
+                while not done() and time.monotonic() < until:
+                    time.sleep(0.02)
+                if done():
+                    return
+        elif tool in ("iphone_tap", "iphone_long_press"):
+            self.window.glide(args["x"], args["y"])
+            if tool == "iphone_tap":
+                self.window.show("tap", n=args.get("count", 1))
+            else:
+                self.window.show("press", ms=round(1000 * args.get("seconds", 1)))
+        elif tool == "iphone_swipe":
+            self.window.glide(args["from_x"], args["from_y"])
+            if args.get("hold"):  # else it is a scroll, and the pointer stays
+                self.window._at = (args["to_x"], args["to_y"])
+            self.window.show("swipe", x=args["to_x"], y=args["to_y"], ms=round(1000 * args.get("seconds", 0.3)), hold=round(1000 * args.get("hold", 0)))
+        elif tool == "iphone_tap_element" and (at := self._seen(args)):
+            self.window.glide(*at)  # the click is shown when the answer says where it was
+        elif tool == "iphone_scroll_collect" or args.get("scroll"):
+            self.window.show("search", down=args.get("scroll") != "up")
+
+    def _after(self, tool: str, answer: dict[str, Any]) -> None:
+        result = answer.get("result") or {}
+        elements = (result.get("structuredContent") or {}).get("elements")
+        if elements or tool not in ONLY_LOOKS:  # an action may have changed the screen
+            self._screen = elements or []
+        if tool in ("iphone_tap_element", "iphone_batch"):
+            taps = TAPPED.findall(" ".join(c.get("text", "") for c in result.get("content", [])))
+            if taps:
+                self.window.show("rest")
+                self.window.glide(*map(float, taps[-1]))
+                self.window.show("tap", n=1)
+                return
+        if tool not in ("iphone_tap", "iphone_long_press", "iphone_swipe"):
+            self.window.show("rest")
+
+    def _seen(self, args: dict[str, Any]) -> tuple[float, float] | None:
+        """Where the target was when the agent last read the screen; only the pointer relies on it."""
+        text, kind, wanted_id = args.get("text"), (args.get("kind") or "").lower(), args.get("id")
+        found = [e for e in self._screen
+                 if (not text or e.get("label") == text) and (not kind or e["type"].lower() == kind) and (not wanted_id or e.get("id") == wanted_id)]
+        index = args.get("index") or 0
+        if index >= len(found):
+            return None
+        e = found[index]
+        return e["x"] + e["width"] / 2, e["y"] + e["height"] / 2
+
+
+def sure_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A step may still see the page before it, where part of a name can match something else: want the exact name, and wait for it."""
+    sure: list[dict[str, Any]] = []
+    for step in steps:
+        if step.get("tool") == "iphone_tap_element" and not step.get("scroll"):
+            step = {"match": "exact", **step}
+            if sure:
+                sure.append({"tool": "iphone_wait_for", "timeout": 5, **{k: step[k] for k in ("text", "kind", "id", "match") if k in step}})
+        sure.append(step)
+    return sure if len(sure) <= 20 else [s if "match" in s or s.get("tool") != "iphone_tap_element" else {"match": "exact", **s} for s in steps]
+
+
+def main() -> int:
+    for stream in (sys.stdin, sys.stdout):  # Windows has another encoding and line ending by default
+        stream.reconfigure(encoding="utf-8", newline="\n")
+    program = find_program("iphone-control")
+    if not program:
+        print("iphone-agent: iphone-control not found: see Install in the README", file=sys.stderr)
+        return 1
+    window: Any = Window()
+    if sys.platform != "linux" or os.environ.get("IPHONE_MIRROR_WINDOW") == "web":
+        from web_window import WebWindow
+
+        window = WebWindow()
+    Relay([program, "mcp", "--local"], window).run(sys.stdin)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

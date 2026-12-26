@@ -98,7 +98,8 @@ fi
 
 say "The app"
 install -m755 "$here/iphone-mirror" "$data/app/iphone-mirror"
-install -m644 "$here/iphone_control_client.py" "$data/app/iphone_control_client.py"
+install -m755 "$here/iphone-agent" "$data/app/iphone-agent"
+install -m644 "$here/iphone_control_client.py" "$here/agent_cursor.py" "$data/app/"
 ln -sfn "$data/app/iphone-mirror" "$bin/iphone-mirror"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$apps"

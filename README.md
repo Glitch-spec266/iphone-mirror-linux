@@ -58,6 +58,31 @@ The buttons under the picture are Home, Messages, paste this computer's clipboar
 
 If your network blocks AirPlay, `iphone-mirror --backend screenshots` shows a few pictures a second without sound.
 
+## Let your AI use it
+
+A plugin for Claude Code: the AI taps, types and scrolls on your iPhone while you watch its pointer in the window. It can test your app, do small chores, or clean up the phone with `/iphone:cleanup` (big videos, look-alike photos, unused apps, tracking settings). It asks what may go before it deletes anything.
+
+It works on Linux, macOS and Windows 11. **On macOS and Windows it is new and has not been tried on a real computer yet.** There the window is a page in Chrome, Edge or Safari for watching only, and it needs no AirPlay.
+
+1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
+2. On Linux, run `./install.sh` as above. On macOS and Windows, install iphone-control and follow its setup:
+
+   ```bash
+   # macOS
+   curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
+   iphone-control
+   ```
+
+   ```powershell
+   # Windows 11, in PowerShell, not as administrator. It also needs Apple's "Apple Devices" app from the Microsoft Store.
+   irm https://github.com/Derrors/iphone-control/releases/latest/download/install.ps1 | iex
+   iphone-control
+   ```
+3. In Claude Code: `/plugin install iphone --marketplace Glitch-spec266/iphone-mirror-linux`
+4. For faster taps, set `IPHONE_CONTROL_TAP_KNOWN=1` in `~/.config/iphone-control/env` and run `iphone-control service restart`.
+
+What the AI reads on your screen goes to the AI you use, so close private apps first.
+
 ## Limits
 
 - The phone's language must be **English**: the app finds buttons in Control Center by name.
