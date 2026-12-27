@@ -17,5 +17,5 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install pytest uv
-      - run: pytest -q tests/test_agent.py tests/test_cleanup.py tests/test_web_window.py
+      - run: pytest -q -rs --durations=5 tests/test_agent.py tests/test_cleanup.py tests/test_web_window.py
       - run: uv run skills/cleanup/phone.py forget
